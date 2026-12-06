@@ -622,16 +622,16 @@ impl Queue {
             true
         } else {
             match failure.kind {
-                FailureKind::BotWall if !job.impersonate => {
+                kind if falls_back_to_browser(kind, job, mode, connected) => {
+                    job.route = DownloadRoute::Browser(None);
+                    true
+                }
+                FailureKind::BotWall if !job.impersonate && !job.route.is_browser() => {
                     job.impersonate = true;
                     true
                 }
                 FailureKind::Expired | FailureKind::Network if job.retries < MAX_RETRIES => {
                     job.retries += 1;
-                    true
-                }
-                kind if falls_back_to_browser(kind, job, mode, connected) => {
-                    job.route = DownloadRoute::Browser(None);
                     true
                 }
                 _ => false,
@@ -915,12 +915,14 @@ fn cuts_remotely(job: &Job, mode: BridgeMode) -> bool {
 }
 
 /// «Авто» tries a connected browser once when the site blocks the country, wants an account or
-/// a human, or still refuses an impersonated client.
+/// a human, or refuses yt-dlp's client; impersonation is the next try only without a browser.
 fn falls_back_to_browser(kind: FailureKind, job: &Job, mode: BridgeMode, connected: bool) -> bool {
-    let blocked = match kind {
-        FailureKind::GeoBlocked | FailureKind::NeedsLogin | FailureKind::BotCheck => true,
-        FailureKind::BotWall => job.impersonate,
-        _ => false,
-    };
+    let blocked = matches!(
+        kind,
+        FailureKind::GeoBlocked
+            | FailureKind::NeedsLogin
+            | FailureKind::BotCheck
+            | FailureKind::BotWall
+    );
     blocked && mode == BridgeMode::Auto && connected && !job.route.is_browser()
 }

@@ -581,12 +581,10 @@ fn auto_mode_without_a_browser_shows_the_block() {
 }
 
 #[test]
-fn a_bot_wall_tries_impersonation_before_the_browser() {
+fn a_bot_wall_goes_straight_to_a_connected_browser() {
     let mut q = queue();
     q.handle(Input::BridgeStatus(true));
     q.handle(paste("https://olympics.com/ru/video/some-race"));
-    let fx = q.handle(Input::Done(JobId(1), failed(FailureKind::BotWall)));
-    assert_eq!(probe_route(&fx), Some(DownloadRoute::Direct));
     let fx = q.handle(Input::Done(JobId(1), failed(FailureKind::BotWall)));
     assert_eq!(probe_route(&fx), Some(DownloadRoute::Browser(None)));
 }
