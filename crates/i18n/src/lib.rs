@@ -148,6 +148,18 @@ pub struct SettingsDialog {
     pub browser_none_found: &'static str,
     /// Short explanation under the browser dropdown.
     pub browser_note: &'static str,
+    /// Label before the dropdown for downloading through a browser's extension.
+    pub bridge_mode: &'static str,
+    /// Choices in that dropdown: when a site refuses, always, never.
+    pub bridge_modes: [&'static str; 3],
+    /// Which browsers' extensions are connected now.
+    pub bridge_connected: fn(&str) -> String,
+    /// Shown while no browser's extension is connected.
+    pub bridge_disconnected: &'static str,
+    /// What going through the browser gives, and what it needs.
+    pub bridge_note: &'static str,
+    /// Button that opens the folder with the browser extension.
+    pub bridge_open_folder: &'static str,
     /// Group heading for updates.
     pub updates_heading: &'static str,
     /// Checkbox for daily automatic update checks.
@@ -220,6 +232,8 @@ pub struct FailureDialog {
     pub retry: &'static str,
     /// Opens Settings to adjust proxy or browser cookies.
     pub settings: &'static str,
+    /// Retries the job through a browser whose extension is connected.
+    pub via_browser: &'static str,
     /// Copies the scrubbed diagnostic report to the clipboard.
     pub copy_report: &'static str,
     /// Confirmation shown after copying the report.
@@ -445,6 +459,7 @@ pub struct Failures {
     pub geo_blocked: &'static str,
     pub drm_protected: &'static str,
     pub proxy_error: &'static str,
+    pub bridge_unavailable: &'static str,
     pub not_started: &'static str,
     pub unsupported: &'static str,
     pub expired: &'static str,
