@@ -2,6 +2,7 @@
 //! bundled roots. A file only lands once its first bytes match a media signature, whatever
 //! `Content-Type` claims. `Downloads` fetches release files for app updates.
 
+mod agent;
 mod downloads;
 mod magic;
 mod split;
@@ -9,7 +10,7 @@ mod split;
 pub use downloads::Downloads;
 
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -25,8 +26,9 @@ use pastegrab_domain::media::{
 };
 use pastegrab_domain::network::redact_secrets;
 use ureq::http::Response;
-use ureq::{Agent, Proxy, ResponseExt};
+use ureq::{Agent, ResponseExt};
 
+use agent::AgentCache;
 use magic::{Media, SNIFF_LEN};
 
 const BUFFER: usize = 256 * 1024;
@@ -38,7 +40,7 @@ const CONNECTIONS: usize = 4;
 /// Media files served as they are.
 #[derive(Clone)]
 pub struct Direct {
-    agent: Agent,
+    agents: AgentCache,
     network: SharedNetwork,
     connections: usize,
     split_from: u64,
@@ -64,40 +66,21 @@ impl Direct {
 
     fn agent(&self) -> Result<Agent, Failure> {
         let proxy = self.network.effective().proxy;
-        if let Some(url) = proxy.url().filter(|u| u.is_http()) {
-            let parsed = Proxy::new(url.as_str()).map_err(|e| {
-                Failure::new(FailureKind::ProxyError, redact_secrets(&e.to_string()))
-            })?;
-            return Ok(build_agent(Some(parsed)));
-        }
-        if proxy.is_direct() {
-            return Ok(build_agent(None));
-        }
-        Ok(self.agent.clone())
+        self.agents
+            .get(&proxy)
+            .map_err(|e| Failure::new(FailureKind::ProxyError, redact_secrets(&e.to_string())))
     }
 }
 
 impl Default for Direct {
     fn default() -> Self {
         Self {
-            agent: build_agent(None),
+            agents: AgentCache::new(Some(CONNECTIONS)),
             network: SharedNetwork::default(),
             connections: CONNECTIONS,
             split_from: SPLIT_FROM,
         }
     }
-}
-
-fn build_agent(proxy: Option<Proxy>) -> Agent {
-    Agent::config_builder()
-        .proxy(proxy)
-        .timeout_connect(Some(Duration::from_secs(20)))
-        .timeout_recv_response(Some(Duration::from_secs(30)))
-        .timeout_per_read(Some(Duration::from_secs(30)))
-        .max_idle_connections_per_host(CONNECTIONS)
-        .user_agent(concat!("pastegrab/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into()
 }
 
 impl Resolver for Direct {
@@ -175,12 +158,14 @@ impl Fetcher for Direct {
             split.download(body, &head[..read], progress, cancel)?;
             return finish(work, &name, &part);
         }
-        let mut file = File::create(&part).map_err(|e| io_failure(&e, "creating the file"))?;
+        let file = File::create(&part).map_err(|e| io_failure(&e, "creating the file"))?;
         if let Some(total) = total {
             file.set_len(total)
                 .map_err(|e| io_failure(&e, "reserving space for the file"))?;
         }
-        file.write_all(&head[..read])
+        let mut writer = BufWriter::with_capacity(BUFFER, file);
+        writer
+            .write_all(&head[..read])
             .map_err(|e| io_failure(&e, "writing the file"))?;
 
         let mut buf = vec![0; BUFFER];
@@ -197,7 +182,8 @@ impl Fetcher for Direct {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(Failure::new(FailureKind::Network, e.to_string())),
             };
-            file.write_all(&buf[..n])
+            writer
+                .write_all(&buf[..n])
                 .map_err(|e| io_failure(&e, "writing the file"))?;
             done = done.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
             if reported.elapsed() >= REPORT_EVERY {
@@ -205,6 +191,9 @@ impl Fetcher for Direct {
                 progress.report(Phase::Download, sample(done, total, started));
             }
         }
+        let file = writer
+            .into_inner()
+            .map_err(|e| io_failure(e.error(), "flushing the file"))?;
         if total.is_some_and(|expected| done < expected) {
             file.set_len(done)
                 .map_err(|e| io_failure(&e, "trimming the file"))?;

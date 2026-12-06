@@ -2,24 +2,27 @@
 //! the size its caller expects.
 
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, BufWriter, Read};
 use std::path::Path;
 use std::time::Duration;
 
 use pastegrab_app::network::SharedNetwork;
-use ureq::{Agent, Proxy};
+use ureq::Agent;
+
+use crate::BUFFER;
+use crate::agent::AgentCache;
 
 /// Plain downloads, for app updates.
 #[derive(Clone)]
 pub struct Downloads {
-    agent: Agent,
+    agents: AgentCache,
     network: SharedNetwork,
 }
 
 impl Default for Downloads {
     fn default() -> Self {
         Self {
-            agent: build_agent(None),
+            agents: AgentCache::new(None),
             network: SharedNetwork::default(),
         }
     }
@@ -37,14 +40,7 @@ impl Downloads {
 
     fn agent(&self) -> io::Result<Agent> {
         let proxy = self.network.effective().proxy;
-        if let Some(url) = proxy.url().filter(|u| u.is_http()) {
-            let parsed = Proxy::new(url.as_str()).map_err(io::Error::other)?;
-            return Ok(build_agent(Some(parsed)));
-        }
-        if proxy.is_direct() {
-            return Ok(build_agent(None));
-        }
-        Ok(self.agent.clone())
+        self.agents.get(&proxy).map_err(io::Error::other)
     }
 
     /// The body of `url`.
@@ -81,14 +77,18 @@ impl Downloads {
 
     fn stream(&self, url: &str, dest: &Path, limit: u64) -> io::Result<()> {
         let mut response = self.agent()?.get(url).call().map_err(io_error)?;
-        let mut file = File::create(dest)?;
+        let file = File::create(dest)?;
+        let mut writer = BufWriter::with_capacity(BUFFER, file);
         let mut body = response
             .body_mut()
             .as_reader()
             .take(limit.saturating_add(1));
-        if io::copy(&mut body, &mut file)? > limit {
+        if io::copy(&mut body, &mut writer)? > limit {
             return Err(too_large(limit));
         }
+        let file = writer
+            .into_inner()
+            .map_err(io::IntoInnerError::into_error)?;
         file.sync_all()
     }
 
@@ -118,17 +118,6 @@ impl Downloads {
         let _ = req.send(body).map_err(io_error)?;
         Ok(())
     }
-}
-
-fn build_agent(proxy: Option<Proxy>) -> Agent {
-    Agent::config_builder()
-        .proxy(proxy)
-        .timeout_connect(Some(Duration::from_secs(20)))
-        .timeout_recv_response(Some(Duration::from_secs(30)))
-        .timeout_per_read(Some(Duration::from_secs(30)))
-        .user_agent(concat!("pastegrab/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into()
 }
 
 fn io_error(e: ureq::Error) -> io::Error {
