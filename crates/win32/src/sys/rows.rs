@@ -310,9 +310,15 @@ fn subitem(list: HWND, draw: &mut NMLVCUSTOMDRAW, ctx: &PaintContext<'_>) -> u32
     };
     let (row_alpha, buttons_alpha) = ctx.fades.alphas(row.id);
     let selected = is_selected(list, index);
-    let Some(rect) = cell(list, index, draw.iSubItem) else {
+    let Some(mut rect) = cell(list, index, draw.iSubItem) else {
         return CDRF_DODEFAULT;
     };
+    // Column 0's bounds span the whole row, so the title stops where the state column starts.
+    if draw.iSubItem == 0
+        && let Some(state) = cell(list, index, STATE_COLUMN)
+    {
+        rect.right = rect.right.min(state.left);
+    }
     let canvas = Canvas {
         hdc: draw.nmcd.hdc,
         cell: rect,
