@@ -346,7 +346,7 @@ Failure kinds. The patterns sit in one table in `ytdlp`, tested against recorded
 | `NotStarted` | `This live event will begin` | None | The stream has not started |
 | `Unsupported` | `Unsupported URL` | None | No video on this page; copy the video's own link |
 | `Expired` | HTTP 403 during a fetch | Re-probe once | Nothing |
-| `Network` | Timeouts, resets, DNS errors | Three retries with backoff | No connection, retrying |
+| `Network` | Timeouts, resets, DNS errors | Two more tries, then once through a connected browser in «Когда сайт не пускает» | No connection, retrying |
 | `DiskFull` | `No space left on device` | Pause the queue | The disk is full |
 | `ToolBroken` | Exit code `0xC0000135` or `0xC0000139`, failed spawn | Reinstall that tool once | Repairing components |
 | `Internal` | Anything else, panics | None | Copy diagnostics and send them to you |
@@ -372,13 +372,13 @@ Failure kinds. The patterns sit in one table in `ytdlp`, tested against recorded
 - The extension finds the bridge through native messaging. Startup registers `io.pastegrab.bridge` under `HKCU\Software\<browser>\NativeMessagingHosts` for Chrome, Edge, Brave, Yandex Browser, Vivaldi, Chromium and Firefox; Opera reads Chrome's key. The browser starts `pastegrab-app.exe` as the host, which starts pastegrab if it isn't running, reads the endpoint file and passes the port and token to the extension.
 - The extension long-polls `/peer/next` for work, runs each request as a `fetch()` with the browser's cookies, and posts the status, headers and body back to `/peer/head`, `/peer/chunk` and `/peer/end`. The bytes travel over plain HTTP to localhost, out of reach of native messaging's 1 MiB message cap. A `410` on a chunk means yt-dlp gave up, and the extension aborts that fetch. A browser silent for 45 s counts as gone, and its queued fetches fail at once.
 - A page the site refuses to a fetch, a GET answered with a 403 HTML page, is read from a tab instead: one already showing it, or a muted background tab the extension opens and closes. olympics.com's CDN refuses the extension's fetch of every HTML page while the same page opens in a tab; its token API and video segments pass as fetches.
-- Chrome 109 stops an extension's worker after 30 s without extension events, and the worker's own fetches don't count. The native host pings the extension every 20 s while the browser keeps it open, and an alarm every 30 s wakes a worker that stopped anyway.
+- Chrome 109 stops an extension's worker after 30 s without extension events, and the worker's own fetches don't count. The native host pings the extension every 20 s while the browser keeps it open, and an alarm every 30 s wakes a worker that stopped anyway. The extension listens for the browser's startup, which starts its worker with the browser.
 - yt-dlp loads `pastegrab_bridge.py` from `<data>\bridge\plugins`, a request handler that sends each request to `/fetch` and hands yt-dlp the relayed answer. Browser runs also get `--downloader native`, and `--proxy` and `http_proxy` point at the bridge: a request that skips the plugin, ffmpeg's included, meets a 401 instead of going out over his own connection.
 - On a browser route, sections are cut locally after the download instead of by ffmpeg over the network.
 
 | «Через браузер» | What happens |
 |---|---|
-| «Когда сайт не пускает» (Auto, the default) | Direct first. After `GeoBlocked`, `NeedsLogin`, `BotCheck` or `BotWall`, the job retries once through a connected browser. |
+| «Когда сайт не пускает» (Auto, the default) | Direct first. After `GeoBlocked`, `NeedsLogin`, `BotCheck` or `BotWall`, or a `Network` failure that outlasts its retries, the job tries once through a connected browser. |
 | «Всегда» (Always) | Every probe and download goes through the browser. With no browser connected the job fails with `BridgeUnavailable` and never falls back to his own address. |
 | «Никогда» (Off) | Nothing goes through a browser. |
 
