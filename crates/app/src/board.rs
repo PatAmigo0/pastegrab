@@ -209,18 +209,14 @@ impl Board {
     }
 
     fn edit(&mut self, id: JobId, change: impl FnOnce(&mut Row)) -> Change {
-        match self
-            .rows
-            .iter_mut()
-            .enumerate()
-            .find(|(_, row)| row.id == id)
-        {
-            Some((index, row)) => {
-                change(row);
-                Change::Row(index)
-            }
-            None => Change::Nothing,
-        }
+        let Ok(index) = self.rows.binary_search_by_key(&id, |row| row.id) else {
+            return Change::Nothing;
+        };
+        let Some(row) = self.rows.get_mut(index) else {
+            return Change::Nothing;
+        };
+        change(row);
+        Change::Row(index)
     }
 }
 

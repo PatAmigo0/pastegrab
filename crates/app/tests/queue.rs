@@ -797,3 +797,20 @@ fn switching_to_always_plans_a_held_fragment_for_a_local_cut_and_saves_the_mode(
     assert_eq!(fetch.route, DownloadRoute::Browser(None));
     assert_eq!(fetch.plan.section, None);
 }
+
+#[test]
+fn clear_ended_drops_finished_jobs_and_keeps_live_ones_searchable() {
+    let mut q = queue();
+    q.handle(paste("https://youtu.be/AAAAAAAAAAA"));
+    q.handle(paste("https://youtu.be/BBBBBBBBBBB"));
+    q.handle(paste("https://youtu.be/CCCCCCCCCCC"));
+    q.handle(Input::Cancel(JobId(1)));
+    q.handle(Input::Done(JobId(2), failed(FailureKind::Unavailable)));
+
+    assert_eq!(q.handle(Input::ClearEnded), []);
+    assert_eq!(q.states(), [(JobId(3), JobState::Probing)]);
+
+    // Binary search still finds the remaining job after prefix removal.
+    let fx = q.handle(Input::Done(JobId(3), Outcome::Probed(Ok(resolved("C")))));
+    assert_eq!(started(&fx), [(JobId(3), Step::Fetch)]);
+}

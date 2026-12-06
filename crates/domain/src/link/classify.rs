@@ -158,6 +158,15 @@ pub enum DedupKey {
     Url(String),
 }
 
+/// Borrowed counterpart of [`DedupKey`] for comparing links without allocating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DedupKeyRef<'a> {
+    /// An item on a known site, however its link was written.
+    Item(Site, LinkKind, &'a str),
+    /// Anything else, by its cleaned URL.
+    Url(&'a str),
+}
+
 impl Link {
     /// Two links with the same key are the same download.
     #[must_use]
@@ -165,6 +174,15 @@ impl Link {
         match (self.site, &self.id) {
             (Some(site), Some(id)) => DedupKey::Item(site, self.kind, id.clone()),
             _ => DedupKey::Url(self.url.as_str().to_owned()),
+        }
+    }
+
+    /// Borrowed key for comparing two links without allocating.
+    #[must_use]
+    pub fn dedup_key_ref(&self) -> DedupKeyRef<'_> {
+        match (self.site, self.id.as_deref()) {
+            (Some(site), Some(id)) => DedupKeyRef::Item(site, self.kind, id),
+            _ => DedupKeyRef::Url(self.url.as_str()),
         }
     }
 

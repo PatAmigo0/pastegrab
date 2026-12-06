@@ -127,6 +127,8 @@ pub enum Input {
     Retry(JobId),
     /// Start a stopped job over through a connected browser.
     RetryViaBrowser(JobId),
+    /// Drop ended (done, failed or cancelled) jobs from the queue.
+    ClearEnded,
     /// Let a held job download.
     Start(JobId),
     /// Another profile; a probed job gets a new plan from the same probe.
@@ -341,7 +343,16 @@ impl Queue {
             Input::RetryViaBrowser(id) => {
                 self.retry_job(id, Some(DownloadRoute::Browser(None)), &mut fx);
             }
-            Input::BridgeStatus(connected) => self.bridge_changed(connected, &mut fx),
+            Input::ClearEnded => {
+                self.jobs.retain(|j| !j.state.is_over());
+                return fx;
+            }
+            Input::BridgeStatus(connected) => {
+                self.bridge_changed(connected, &mut fx);
+                if connected {
+                    return fx;
+                }
+            }
             Input::Start(id) => {
                 if let Some(job) = self.job(id) {
                     job.held = false;
@@ -349,29 +360,35 @@ impl Queue {
             }
             Input::Profile(id, profile) => self.reprofile(id, profile, &mut fx),
             Input::Section(id, section) => self.resection(id, section, &mut fx),
-            Input::Dest(dest) if dest != self.settings.dest => {
-                self.settings.dest = dest;
-                fx.push(self.choices());
+            Input::Dest(dest) => {
+                if dest != self.settings.dest {
+                    self.settings.dest = dest;
+                    fx.push(self.choices());
+                }
+                return fx;
             }
-            Input::DefaultProfile(profile) if profile != self.settings.profile => {
-                self.settings.profile = profile;
-                fx.push(self.choices());
+            Input::DefaultProfile(profile) => {
+                if profile != self.settings.profile {
+                    self.settings.profile = profile;
+                    fx.push(self.choices());
+                }
+                return fx;
             }
-            Input::TutorialSeen(version) if version > self.settings.tutorial => {
-                self.settings.tutorial = version;
-                fx.push(self.choices());
+            Input::TutorialSeen(version) => {
+                if version > self.settings.tutorial {
+                    self.settings.tutorial = version;
+                    fx.push(self.choices());
+                }
+                return fx;
             }
-            Input::VersionSeen(version)
-                if self.settings.last_version.as_deref() != Some(version.as_str()) =>
-            {
-                self.settings.last_version = Some(version);
-                fx.push(self.choices());
+            Input::VersionSeen(version) => {
+                if self.settings.last_version.as_deref() != Some(version.as_str()) {
+                    self.settings.last_version = Some(version);
+                    fx.push(self.choices());
+                }
+                return fx;
             }
             Input::Preferences(prefs) => self.set_preferences(prefs, &mut fx),
-            Input::Dest(_)
-            | Input::DefaultProfile(_)
-            | Input::TutorialSeen(_)
-            | Input::VersionSeen(_) => {}
             Input::Done(id, outcome) => self.done(id, outcome, &mut fx),
             Input::Shutdown => {
                 self.shutdown(&mut fx);
@@ -397,7 +414,8 @@ impl Queue {
     }
 
     fn job(&mut self, id: JobId) -> Option<&mut Job> {
-        self.jobs.iter_mut().find(|j| j.id == id)
+        let idx = self.jobs.binary_search_by_key(&id, |j| j.id).ok()?;
+        self.jobs.get_mut(idx)
     }
 
     fn paste(&mut self, paste: &Paste, fx: &mut Vec<Effect>) {
@@ -406,19 +424,27 @@ impl Queue {
             fx.push(Effect::Show(ViewUpdate::NoLinks));
         }
         for link in links {
-            let key = link.dedup_key();
-            let active = self
-                .jobs
-                .iter()
-                .any(|j| !j.state.is_over() && j.link.dedup_key() == key);
+            let key = link.dedup_key_ref();
+            let mut active = false;
+            let mut retryable = None;
+            for job in self.jobs.iter().rev() {
+                if job.link.dedup_key_ref() != key {
+                    continue;
+                }
+                if !job.state.is_over() {
+                    active = true;
+                    break;
+                }
+                if retryable.is_none()
+                    && matches!(job.state, JobState::Failed(_) | JobState::Cancelled)
+                {
+                    retryable = Some(job.id);
+                }
+            }
             if active {
                 continue;
             }
-            if let Some(existing) = self.jobs.iter().rev().find_map(|j| {
-                (matches!(j.state, JobState::Failed(_) | JobState::Cancelled)
-                    && j.link.dedup_key() == key)
-                    .then_some(j.id)
-            }) {
+            if let Some(existing) = retryable {
                 if let Some(job) = self.job(existing) {
                     job.held = paste.hold;
                     if paste.section.is_some() {
@@ -494,6 +520,11 @@ impl Queue {
         }
         let changed = self.apply(id, event, fx);
         if changed && event == JobEvent::Cancel {
+            if let Some(job) = self.job(id) {
+                job.resolved = None;
+                job.plan = None;
+                job.fetched = None;
+            }
             self.clean_job(id, fx);
         }
     }
@@ -622,6 +653,9 @@ impl Queue {
                 self.apply(id, JobEvent::Finish(Step::Fetch), fx);
             }
             Outcome::Converted(Ok((file, size))) => {
+                job.resolved = None;
+                job.plan = None;
+                job.fetched = None;
                 self.apply(id, JobEvent::Finish(Step::Convert), fx);
                 fx.push(Effect::Show(ViewUpdate::Finished { id, file, size }));
             }
@@ -876,7 +910,7 @@ impl Queue {
         let data = self.settings.data.clone();
         let dest = self.settings.dest.clone();
         let mode = self.settings.bridge;
-        let job = self.jobs.iter_mut().find(|j| j.id == id)?;
+        let job = self.job(id)?;
         let route = effective_route(mode, &job.route);
         let name = id.0.to_string();
         let probe_dir = data.join("jobs").join(&name);

@@ -210,13 +210,14 @@ impl Permits {
 /// `jobs` is in queue order; only jobs the caller marks as allowed to advance are offered.
 #[must_use]
 pub fn schedule(jobs: &[(JobId, JobState)], permits: Permits) -> Vec<(JobId, Step)> {
-    let busy = |step: Step| {
-        jobs.iter()
-            .filter(|(_, s)| s.running() == Some(step))
-            .count()
-    };
+    let mut busy = [0_usize; 3];
+    for &(_, state) in jobs {
+        if let Some(step) = state.running() {
+            busy[step as usize] += 1;
+        }
+    }
     let mut free = [Step::Probe, Step::Fetch, Step::Convert]
-        .map(|step| permits.limit(step).saturating_sub(busy(step)));
+        .map(|step| permits.limit(step).saturating_sub(busy[step as usize]));
     let mut start = Vec::new();
     for &(id, state) in jobs {
         let Some(step) = state.waiting_for() else {

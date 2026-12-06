@@ -1821,6 +1821,7 @@ impl Ui {
             board.clear_ended();
             board.rows().len()
         };
+        let _ = self.core.send(Input::ClearEnded);
         deselect_all(c.list);
         set_item_count(c.list, count);
         self.clear_enabled.set(false);
