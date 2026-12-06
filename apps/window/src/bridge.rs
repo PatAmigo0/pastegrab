@@ -2,6 +2,7 @@
 //! loopback server, and the hooks that tie it to the core and the window.
 
 use std::env;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -11,6 +12,7 @@ use pastegrab_app::queue::Input;
 use pastegrab_app::runtime::Handle;
 use pastegrab_bridge::{BridgeServer, HOST_NAME, Materialized};
 use pastegrab_deploy::launch;
+use pastegrab_i18n::RU;
 use pastegrab_os::FileLog;
 use pastegrab_win32::WinView;
 
@@ -35,6 +37,12 @@ impl Bridge {
             ) {
                 log.write(&format!("bridge: registering the native host: {e}"));
             }
+            // A browser loads the extension from the saved folder, so it follows each update.
+            if let Some(saved) = saved_extension().filter(|dir| dir.join("manifest.json").is_file())
+                && let Err(e) = pastegrab_bridge::write_chromium_extension(&saved)
+            {
+                log.write(&format!("bridge: refreshing the saved extension: {e}"));
+            }
             let server = BridgeServer::start(Some(&files.root))
                 .map_err(|e| format!("starting its server: {e}"))?;
             Ok::<_, String>(Self { server, files })
@@ -49,7 +57,8 @@ impl Bridge {
         self.server.port()
     }
 
-    /// `network` with this bridge: where yt-dlp reaches it, who is connected, the extension.
+    /// `network` with this bridge: where yt-dlp reaches it, who is connected, and where the
+    /// extension gets saved.
     pub fn attach(&self, network: SharedNetwork) -> SharedNetwork {
         let endpoint = BridgeEndpoint {
             url: self.server.url(),
@@ -60,7 +69,7 @@ impl Bridge {
         network.with_bridge(
             endpoint,
             Arc::new(move || pool.connected_browsers()),
-            self.files.extension_dir.clone(),
+            Arc::new(save_extension),
         )
     }
 
@@ -79,6 +88,17 @@ impl Bridge {
             view.enqueue_from_bridge(request.url, request.peer_id);
         }));
     }
+}
+
+/// The folder «Расширение для браузера» saves the extension to, inside Downloads.
+fn saved_extension() -> Option<PathBuf> {
+    pastegrab_win32::downloads_folder().map(|downloads| downloads.join(RU.extension.folder))
+}
+
+fn save_extension() -> io::Result<PathBuf> {
+    let folder = saved_extension().ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+    pastegrab_bridge::write_chromium_extension(&folder)?;
+    Ok(folder)
 }
 
 /// Whether a browser started this exe as its extension's native messaging host.

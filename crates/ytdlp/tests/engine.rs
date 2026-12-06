@@ -466,7 +466,7 @@ mod bridge {
                     Vec::new()
                 }
             }),
-            PathBuf::from("/data/bridge/extension"),
+            Arc::new(|| Ok(PathBuf::from("/home/me/Downloads/pastegrab"))),
         )
     }
 

@@ -24,8 +24,10 @@ pub struct Strings {
     pub clear: &'static str,
     /// The button that replays the first-run guide.
     pub help: &'static str,
-    /// The button that opens the Settings dialog.
-    pub settings_button: &'static str,
+    /// The button beside «?» and the menu it opens.
+    pub main_menu: MainMenu,
+    /// Saving the browser extension where a browser can load it from.
+    pub extension: Extension,
     /// The job list's columns.
     pub columns: Columns,
     /// The job list's right-click menu.
@@ -80,6 +82,30 @@ pub struct Strings {
     pub tray: Tray,
     /// The Settings dialog and its update controls.
     pub settings: SettingsDialog,
+}
+
+/// The main window's menu button and its items.
+#[derive(Debug)]
+pub struct MainMenu {
+    /// The button that opens the menu.
+    pub button: &'static str,
+    /// Opens the Settings dialog.
+    pub settings: &'static str,
+    /// Saves the browser extension into Downloads.
+    pub extension: &'static str,
+}
+
+/// Saving the browser extension into Downloads, and how to add it to a browser.
+#[derive(Debug)]
+pub struct Extension {
+    /// The folder written into Downloads.
+    pub folder: &'static str,
+    /// The title of the message after saving.
+    pub title: &'static str,
+    /// Where the folder went and how to load it into a browser.
+    pub steps: &'static str,
+    /// Why saving failed.
+    pub failed: fn(&str) -> String,
 }
 
 /// Text for the system tray menu.
@@ -158,8 +184,8 @@ pub struct SettingsDialog {
     pub bridge_disconnected: &'static str,
     /// What going through the browser gives, and what it needs.
     pub bridge_note: &'static str,
-    /// Button that opens the folder with the browser extension.
-    pub bridge_open_folder: &'static str,
+    /// Button that saves the browser extension into Downloads.
+    pub bridge_extension: &'static str,
     /// Group heading for updates.
     pub updates_heading: &'static str,
     /// Checkbox for daily automatic update checks.

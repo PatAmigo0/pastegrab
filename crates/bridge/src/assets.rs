@@ -60,11 +60,7 @@ pub fn materialize(data_dir: &Path, host_exe: &Path) -> io::Result<Materialized>
     write_if_changed(&plugin_file, BRIDGE_PLUGIN_PY.as_bytes())?;
 
     let extension_dir = root.join("extension");
-    write_extension_bundle(
-        &extension_dir.join("chromium"),
-        EXT_MANIFEST_CHROMIUM,
-        EXT_ADAPTER_CHROMIUM_JS,
-    )?;
+    write_chromium_extension(&extension_dir.join("chromium"))?;
     write_extension_bundle(
         &extension_dir.join("firefox"),
         EXT_MANIFEST_FIREFOX,
@@ -110,6 +106,15 @@ pub fn materialize(data_dir: &Path, host_exe: &Path) -> io::Result<Materialized>
     })
 }
 
+/// Writes the Chromium extension into `dir`, the folder a browser loads unpacked.
+///
+/// # Errors
+///
+/// File system errors while creating `dir` or writing its files.
+pub fn write_chromium_extension(dir: &Path) -> io::Result<()> {
+    write_extension_bundle(dir, EXT_MANIFEST_CHROMIUM, EXT_ADAPTER_CHROMIUM_JS)
+}
+
 fn write_extension_bundle(dir: &Path, manifest: &str, adapter_js: &str) -> io::Result<()> {
     write_if_changed(&dir.join("manifest.json"), manifest.as_bytes())?;
     let mut bg = String::with_capacity(
@@ -138,4 +143,33 @@ fn write_if_changed(path: &Path, content: &[u8]) -> io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     fs::write(path, content)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::write_chromium_extension;
+
+    #[test]
+    fn the_chromium_extension_lands_whole_in_a_folder_of_any_name() {
+        let root = std::env::temp_dir().join(format!("pastegrab-export-{}", std::process::id()));
+        let dir = root.join("Расширение pastegrab");
+        write_chromium_extension(&dir).unwrap();
+        write_chromium_extension(&dir).unwrap();
+
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["manifest_version"], 3);
+        assert!(manifest["key"].is_string(), "{manifest}");
+        assert!(
+            fs::read_to_string(dir.join("background.js"))
+                .unwrap()
+                .contains("connectNative")
+        );
+        for icon in ["icon16.png", "icon48.png", "icon128.png"] {
+            assert!(dir.join("icons").join(icon).is_file(), "{icon}");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

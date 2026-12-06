@@ -6,7 +6,6 @@ mod updates;
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::c_void;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
@@ -44,7 +43,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
-use super::{rows, shell};
+use super::{extension, rows, shell};
 use crate::cell::scale;
 use crate::update::{self, UpdateControl, UpdateInfo};
 
@@ -137,7 +136,6 @@ pub(super) fn open(
         browser_choices,
         browser_selected,
         network: network.clone(),
-        extension_dir: network.extension_dir().map(PathBuf::from),
         proxy_error: Cell::new(false),
         version_outdated: Cell::new(false),
         high_contrast: rows::high_contrast(),
@@ -216,7 +214,6 @@ struct DialogState {
     browser_choices: Vec<(String, BrowserChoice)>,
     browser_selected: usize,
     network: SharedNetwork,
-    extension_dir: Option<PathBuf>,
     proxy_error: Cell<bool>,
     version_outdated: Cell<bool>,
     high_contrast: bool,
@@ -395,7 +392,7 @@ impl DialogState {
         if let Some(c) = self.controls.get() {
             let status = update::bridge_status(&self.network.connected_browsers(), &RU.settings);
             c.network
-                .refresh_bridge(&status, self.extension_dir.is_some());
+                .refresh_bridge(&status, self.network.bridge().is_some());
         }
     }
 
@@ -488,10 +485,8 @@ impl DialogState {
             (network::ID_PROXY_MODE, CBN_SELCHANGE) | (network::ID_PROXY_ADDR, EN_CHANGE) => {
                 self.refresh_network_hint();
             }
-            (network::ID_BRIDGE_FOLDER, BN_CLICKED) => {
-                if let Some(dir) = &self.extension_dir {
-                    shell::open(dir);
-                }
+            (network::ID_BRIDGE_EXTENSION, BN_CLICKED) => {
+                extension::save_to_downloads(hwnd, &self.network);
             }
             (updates::ID_CHECK, BN_CLICKED) => {
                 self.start_check(hwnd);

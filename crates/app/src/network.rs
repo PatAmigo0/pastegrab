@@ -1,7 +1,8 @@
 //! Shared runtime network configuration read by resolvers, fetchers and update downloads.
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::PathBuf;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use pastegrab_domain::network::{
@@ -82,11 +83,13 @@ impl fmt::Debug for BridgeEndpoint {
 type SystemProxyProbe = Arc<dyn Fn() -> Option<ProxyUrl> + Send + Sync>;
 type BrowserProbe = Arc<dyn Fn() -> Vec<DetectedBrowser> + Send + Sync>;
 type ConnectedProbe = Arc<dyn Fn() -> Vec<ConnectedBrowser> + Send + Sync>;
+/// Writes the browser extension where the person can load it from and returns that folder.
+pub type ExtensionExport = Arc<dyn Fn() -> io::Result<PathBuf> + Send + Sync>;
 
 struct BridgeLink {
     endpoint: BridgeEndpoint,
     connected: ConnectedProbe,
-    extension_dir: PathBuf,
+    export: ExtensionExport,
 }
 
 /// Thread-safe handle to live network preferences plus OS proxy and browser probes.
@@ -127,18 +130,18 @@ impl SharedNetwork {
     }
 
     /// Adds the running browser bridge: where yt-dlp reaches it, which browsers are connected
-    /// right now, and the folder with the extension to load into a browser.
+    /// right now, and how to save the extension for a browser to load.
     #[must_use]
     pub fn with_bridge(
         mut self,
         endpoint: BridgeEndpoint,
         connected: ConnectedProbe,
-        extension_dir: PathBuf,
+        export: ExtensionExport,
     ) -> Self {
         self.bridge = Some(Arc::new(BridgeLink {
             endpoint,
             connected,
-            extension_dir,
+            export,
         }));
         self
     }
@@ -206,12 +209,11 @@ impl SharedNetwork {
         !self.connected_browsers().is_empty()
     }
 
-    /// The folder with the browser extension to load, when this run has a bridge.
+    /// Saves the browser extension for a browser to load and returns its folder, when this run
+    /// has a bridge.
     #[must_use]
-    pub fn extension_dir(&self) -> Option<&Path> {
-        self.bridge
-            .as_deref()
-            .map(|link| link.extension_dir.as_path())
+    pub fn export_extension(&self) -> Option<io::Result<PathBuf>> {
+        self.bridge.as_deref().map(|link| (link.export)())
     }
 
     /// The browser that bridge fetches prefer: the one chosen for login, else none.
@@ -231,7 +233,7 @@ impl SharedNetwork {
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     use pastegrab_domain::network::{
@@ -291,7 +293,7 @@ mod tests {
         let plain = SharedNetwork::default();
         assert_eq!(plain.bridge(), None);
         assert!(!plain.has_connected_browser());
-        assert_eq!(plain.extension_dir(), None);
+        assert!(plain.export_extension().is_none());
 
         let edge = ConnectedBrowser {
             peer_id: "p1".into(),
@@ -304,18 +306,19 @@ mod tests {
             token: "0123456789abcdef".into(),
             plugin_dir: PathBuf::from("C:\\data\\bridge\\plugins"),
         };
+        let saved = PathBuf::from("C:\\Users\\me\\Downloads\\Расширение pastegrab");
         let net = SharedNetwork::default().with_bridge(
             endpoint.clone(),
             Arc::new(move || vec![edge.clone()]),
-            PathBuf::from("C:\\data\\bridge\\extension"),
+            Arc::new({
+                let saved = saved.clone();
+                move || Ok(saved.clone())
+            }),
         );
         assert_eq!(net.bridge(), Some(&endpoint));
         assert!(net.has_connected_browser());
         assert_eq!(net.connected_browsers()[0].browser_id, "edge");
-        assert_eq!(
-            net.extension_dir(),
-            Some(Path::new("C:\\data\\bridge\\extension"))
-        );
+        assert_eq!(net.export_extension().and_then(Result::ok), Some(saved));
         let shown = format!("{endpoint:?}");
         assert!(!shown.contains("0123456789abcdef"), "{shown}");
     }

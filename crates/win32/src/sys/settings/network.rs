@@ -27,7 +27,7 @@ const ID_BROWSER_NOTE: i32 = 216;
 const ID_BRIDGE_MODE: i32 = 217;
 const ID_BRIDGE_NOTE: i32 = 218;
 const ID_BRIDGE_STATUS: i32 = 219;
-pub(super) const ID_BRIDGE_FOLDER: i32 = 220;
+pub(super) const ID_BRIDGE_EXTENSION: i32 = 220;
 
 pub(super) struct NetworkPage {
     pub(super) page: HWND,
@@ -39,7 +39,7 @@ pub(super) struct NetworkPage {
     bridge_mode: HWND,
     pub(super) bridge_note: HWND,
     bridge_status: HWND,
-    bridge_folder: HWND,
+    bridge_extension: HWND,
 }
 
 impl NetworkPage {
@@ -238,16 +238,16 @@ impl NetworkPage {
             px(20),
         );
         y += px(28);
-        let bridge_folder = create_child(
+        let bridge_extension = create_child(
             page,
             w!("BUTTON"),
-            RU.settings.bridge_open_folder,
+            RU.settings.bridge_extension,
             WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
             false,
-            ID_BRIDGE_FOLDER,
+            ID_BRIDGE_EXTENSION,
             pad,
             y,
-            px(230),
+            px(300),
             px(30),
         );
 
@@ -264,7 +264,7 @@ impl NetworkPage {
             bridge_mode,
             bridge_note,
             bridge_status,
-            bridge_folder,
+            bridge_extension,
         ] {
             set_font(ctrl, normal);
         }
@@ -279,16 +279,16 @@ impl NetworkPage {
             bridge_mode,
             bridge_note,
             bridge_status,
-            bridge_folder,
+            bridge_extension,
         }
     }
 
     /// Shows which browsers are connected now; the folder button works only with a bridge.
-    pub(super) fn refresh_bridge(&self, status: &str, has_folder: bool) {
+    pub(super) fn refresh_bridge(&self, status: &str, has_bridge: bool) {
         if window_text(self.bridge_status) != status {
             set_text(self.bridge_status, status);
         }
-        enable(self.bridge_folder, has_folder);
+        enable(self.bridge_extension, has_bridge);
     }
 
     pub(super) fn bridge_mode(&self) -> BridgeMode {

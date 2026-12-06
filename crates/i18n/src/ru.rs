@@ -1,6 +1,6 @@
 use crate::{
-    Banner, Columns, FailureDialog, Failures, Fragment, Menu, NoPlan, Notices, Report, RowActions,
-    SettingsDialog, Setup, States, Strings, Tray, Tutorial, Uninstall,
+    Banner, Columns, Extension, FailureDialog, Failures, Fragment, MainMenu, Menu, NoPlan, Notices,
+    Report, RowActions, SettingsDialog, Setup, States, Strings, Tray, Tutorial, Uninstall,
 };
 
 const KB: u64 = 1000;
@@ -16,7 +16,23 @@ pub const RU: Strings = Strings {
     change_folder: "Изменить",
     clear: "Очистить список",
     help: "?",
-    settings_button: "Настройки",
+    main_menu: MainMenu {
+        button: "Меню ▾",
+        settings: "Настройки",
+        extension: "Расширение для браузера",
+    },
+    extension: Extension {
+        folder: "Расширение pastegrab",
+        title: "Расширение для браузера",
+        steps: "Папка «Расширение pastegrab» сохранена в «Загрузки». Чтобы добавить расширение \
+                в браузер:\n\n\
+                1. Откройте в браузере адрес chrome://extensions\n\
+                2. Включите «Режим разработчика».\n\
+                3. Нажмите «Загрузить распакованное расширение» и выберите эту папку \
+                в «Загрузках».\n\n\
+                Не удаляйте папку: браузер берёт расширение из неё.",
+        failed: |reason| format!("Не удалось сохранить расширение в «Загрузки»: {reason}"),
+    },
     columns: Columns {
         title: "Файл",
         state: "Состояние",
@@ -289,7 +305,7 @@ pub const RU: Strings = Strings {
         bridge_connected: |names| format!("На связи: {names}"),
         bridge_disconnected: "Браузер с расширением pastegrab не открыт",
         bridge_note: "Браузер скачивает со своим VPN и входом в аккаунт",
-        bridge_open_folder: "Открыть папку расширения",
+        bridge_extension: "Сохранить расширение в «Загрузки»",
         updates_heading: "Обновления",
         auto_update: "Проверять обновления автоматически",
         update_notifications: "Уведомлять о новых версиях (звук и уведомление)",

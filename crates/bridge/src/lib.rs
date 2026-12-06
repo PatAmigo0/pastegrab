@@ -9,7 +9,7 @@ mod native;
 mod pool;
 mod server;
 
-pub use assets::{Materialized, folder, materialize};
+pub use assets::{Materialized, folder, materialize, write_chromium_extension};
 pub use native::{is_native_host_invocation, run_host};
 pub use pool::BridgePool;
 pub use server::{BridgeServer, EndpointInfo, EnqueueRequest, read_endpoint};

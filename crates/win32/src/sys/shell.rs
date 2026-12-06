@@ -11,9 +11,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Shell::{
-    FILEOPENDIALOGOPTIONS, FOLDERID_Videos, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog,
-    IFileOpenDialog, IShellItem, KF_FLAG_DEFAULT, SHCreateItemFromParsingName,
-    SHGetKnownFolderPath, SIGDN_FILESYSPATH, ShellExecuteW,
+    FILEOPENDIALOGOPTIONS, FOLDERID_Downloads, FOLDERID_Videos, FOS_FORCEFILESYSTEM,
+    FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem, KF_FLAG_DEFAULT,
+    SHCreateItemFromParsingName, SHGetKnownFolderPath, SIGDN_FILESYSPATH, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO,
@@ -62,6 +62,14 @@ fn load_icon(width: SYSTEM_METRICS_INDEX, height: SYSTEM_METRICS_INDEX) -> HICON
 pub fn videos_folder() -> Option<PathBuf> {
     // SAFETY: the returned buffer is ours to free, which `owned` does.
     let path = unsafe { SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None) }.ok()?;
+    Some(PathBuf::from(owned(path)))
+}
+
+/// The person's Downloads folder.
+#[must_use]
+pub fn downloads_folder() -> Option<PathBuf> {
+    // SAFETY: the returned buffer is ours to free, which `owned` does.
+    let path = unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None) }.ok()?;
     Some(PathBuf::from(owned(path)))
 }
 

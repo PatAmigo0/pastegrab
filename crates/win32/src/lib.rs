@@ -16,6 +16,6 @@ pub use update::{UnavailableUpdater, UpdateControl, UpdateInfo, UpdateState};
 
 #[cfg(windows)]
 pub use sys::{
-    Instance, Startup, WinView, alert, ask, claim, enable_dpi, inform, primary_dpi, run,
-    screen_height, videos_folder, window_open,
+    Instance, Startup, WinView, alert, ask, claim, downloads_folder, enable_dpi, inform,
+    primary_dpi, run, screen_height, videos_folder, window_open,
 };

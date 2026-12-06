@@ -48,11 +48,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW, DC_HASDEFID, DM_GETDEFID,
     DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, EN_CHANGE, ES_AUTOHSCROLL,
     GWLP_USERDATA, GetClientRect, GetCursorPos, GetDlgCtrlID, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HMENU, HMENU as MENU, HTTRANSPARENT,
-    HWND_BOTTOM, IDC_ARROW, IDCANCEL, IsDialogMessageW, LoadCursorW, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, MINMAXINFO, MSG, MoveWindow, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SM_CXVSCROLL, SPI_GETNONCLIENTMETRICS, SPI_GETWORKAREA, STN_CLICKED, SW_HIDE,
-    SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU, HMENU as MENU,
+    HTTRANSPARENT, HWND_BOTTOM, IDC_ARROW, IDCANCEL, IsDialogMessageW, LoadCursorW, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, MoveWindow, NONCLIENTMETRICSW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SM_CXVSCROLL, SPI_GETNONCLIENTMETRICS, SPI_GETWORKAREA,
+    STN_CLICKED, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetWindowLongPtrW, SetWindowPos,
     SetWindowTextW, ShowWindow, SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     TrackPopupMenu, TranslateMessage, UIS_SET, UISF_HIDEACCEL, UISF_HIDEFOCUS, WA_INACTIVE,
@@ -68,6 +68,7 @@ use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 use super::bridge::{WM_CORE, WinView};
 use super::dpi;
+use super::extension;
 use super::fade::{self, Fade};
 use super::failure;
 use super::instance::FORWARD;
@@ -106,7 +107,10 @@ const ID_FOLDER: i32 = 108;
 const ID_CHANGE: i32 = 109;
 const ID_CLEAR: i32 = 110;
 const ID_HELP: i32 = 111;
-const ID_SETTINGS: i32 = 112;
+const ID_MENU: i32 = 112;
+/// Items of the menu under `ID_MENU`.
+const MENU_SETTINGS: i32 = 1;
+const MENU_EXTENSION: i32 = 2;
 const ID_BANNER_TEXT: i32 = 113;
 const ID_BANNER_ACTION: i32 = 114;
 const ID_BANNER_DISMISS: i32 = 115;
@@ -284,7 +288,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 struct Controls {
     link: HWND,
     analyze: HWND,
-    settings: HWND,
+    menu: HWND,
     help: HWND,
     banner_bg: HWND,
     banner_text: HWND,
@@ -332,13 +336,13 @@ impl Controls {
                 false,
                 ID_ANALYZE,
             ),
-            settings: child(
+            menu: child(
                 hwnd,
                 w!("BUTTON"),
-                RU.settings_button,
+                RU.main_menu.button,
                 tab | BS_PUSHBUTTON as u32,
                 false,
-                ID_SETTINGS,
+                ID_MENU,
             ),
             help: child(
                 hwnd,
@@ -830,6 +834,30 @@ impl Ui {
         let _ = unsafe { DestroyWindow(hwnd) };
     }
 
+    /// Drops the menu under its button; the extension item needs a running bridge.
+    fn open_menu(&self, hwnd: HWND) {
+        let mut button = RECT::default();
+        // SAFETY: `button` outlives the call.
+        let _ = unsafe { GetWindowRect(self.controls().menu, &raw mut button) };
+        let items = [
+            (MENU_SETTINGS, RU.main_menu.settings, true),
+            (
+                MENU_EXTENSION,
+                RU.main_menu.extension,
+                self.network.bridge().is_some(),
+            ),
+        ];
+        let below = POINT {
+            x: button.left,
+            y: button.bottom,
+        };
+        match popup_at(hwnd, &items, below) {
+            Some(MENU_SETTINGS) => self.open_settings(hwnd, settings::Tab::General),
+            Some(MENU_EXTENSION) => extension::save_to_downloads(hwnd, &self.network),
+            _ => {}
+        }
+    }
+
     fn open_settings(&self, hwnd: HWND, initial_tab: settings::Tab) {
         let Some((normal, bold)) = self.fonts.borrow().as_ref().map(|f| (f.normal, f.bold)) else {
             return;
@@ -938,7 +966,7 @@ impl Ui {
         let def = self.default_button();
         for (id, button) in [
             (ID_ANALYZE, c.analyze),
-            (ID_SETTINGS, c.settings),
+            (ID_MENU, c.menu),
             (ID_HELP, c.help),
             (ID_BANNER_ACTION, c.banner_action),
             (ID_BANNER_DISMISS, c.banner_dismiss),
@@ -1051,7 +1079,7 @@ impl Ui {
         for control in [
             c.link,
             c.analyze,
-            c.settings,
+            c.menu,
             c.help,
             c.banner_action,
             c.banner_dismiss,
@@ -1169,13 +1197,13 @@ impl Ui {
         let (width, height) = (client.right, client.bottom);
         let (margin, gap, tall, button, wide) = (px(16), px(8), px(32), px(104), px(150));
         let help_x = width - margin - tall;
-        let settings_w = px(96);
-        let settings_x = help_x - gap - settings_w;
-        let analyze_x = settings_x - gap - button;
+        let menu_w = px(96);
+        let menu_x = help_x - gap - menu_w;
+        let analyze_x = menu_x - gap - button;
         let link_w = analyze_x - gap - margin;
         place(c.link, margin, margin, link_w, tall);
         place(c.analyze, analyze_x, margin, button, tall);
-        place(c.settings, settings_x, margin, settings_w, tall);
+        place(c.menu, menu_x, margin, menu_w, tall);
         place(c.help, help_x, margin, tall, tall);
         let link_rect = RECT {
             left: margin,
@@ -1414,7 +1442,7 @@ impl Ui {
                 self.clear_ended();
                 self.return_focus_to_link(hwnd);
             }
-            (ID_SETTINGS, BN_CLICKED) => self.open_settings(hwnd, settings::Tab::General),
+            (ID_MENU, BN_CLICKED) => self.open_menu(hwnd),
             (ID_VERSION_BADGE, STN_CLICKED) => self.open_settings(hwnd, settings::Tab::Updates),
             (ID_HELP, BN_CLICKED) => {
                 if let Some((normal, bold)) =
@@ -2360,6 +2388,14 @@ fn selected(list: HWND) -> Option<usize> {
 
 /// Shows a menu at the mouse and returns the chosen item; an id of 0 is a separator.
 fn popup(owner: HWND, items: &[(i32, &str, bool)]) -> Option<i32> {
+    let mut at = POINT::default();
+    // SAFETY: `at` outlives the call.
+    let _ = unsafe { GetCursorPos(&raw mut at) };
+    popup_at(owner, items, at)
+}
+
+/// Shows a menu with its top-left corner at `at` and returns the chosen item.
+fn popup_at(owner: HWND, items: &[(i32, &str, bool)], at: POINT) -> Option<i32> {
     // SAFETY: the menu is created and destroyed here; the item strings outlive each call.
     unsafe {
         let menu: MENU = CreatePopupMenu().ok()?;
@@ -2376,8 +2412,6 @@ fn popup(owner: HWND, items: &[(i32, &str, bool)]) -> Option<i32> {
             let text = HSTRING::from(text);
             let _ = AppendMenuW(menu, flags, usize::try_from(id).unwrap_or(0), &text);
         }
-        let mut at = POINT::default();
-        let _ = GetCursorPos(&raw mut at);
         let chosen = TrackPopupMenu(
             menu,
             TPM_RETURNCMD | TPM_RIGHTBUTTON,
