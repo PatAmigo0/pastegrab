@@ -9,12 +9,13 @@ use std::thread;
 use std::time::Duration;
 
 use pastegrab_app::ports::{
-    FetchRequest, Fetcher, Phase, Progress, ProgressSink, Resolved, Resolver, Source,
+    FetchRequest, Fetcher, Phase, ProbeRequest, Progress, ProgressSink, Resolved, Resolver, Source,
 };
 use pastegrab_app::{Cancel, Failure};
 use pastegrab_domain::job::FailureKind;
 use pastegrab_domain::link::{Link, analyze};
 use pastegrab_domain::media::{AudioCodec, FormatId, MediaInfo, VideoCodec};
+use pastegrab_domain::network::DownloadRoute;
 use pastegrab_domain::plan::{FetchPlan, Machine, plan_fetch};
 use pastegrab_domain::profile::{Container, ProfileKind};
 use pastegrab_testkit::{FakeFetcher, MemFiles, ScriptedRunner, TempDir, Transcript};
@@ -34,6 +35,24 @@ fn link(text: &str) -> Link {
     analyze(text).pop().expect("a link")
 }
 
+fn probe(
+    ytdlp: &YtDlp,
+    url: &str,
+    work_dir: &Path,
+    impersonate: bool,
+    route: &DownloadRoute,
+    cancel: &Cancel,
+) -> Result<Resolved, Failure> {
+    let link = link(url);
+    let request = ProbeRequest {
+        link: &link,
+        work_dir,
+        impersonate,
+        route,
+    };
+    ytdlp.resolve(request, cancel)
+}
+
 #[derive(Default)]
 struct Recorder(Mutex<Vec<(Phase, Progress)>>);
 
@@ -51,9 +70,15 @@ fn a_probe_reads_the_summary_and_the_planner_picks_like_youtube_offers() {
         Transcript::new(&[], 0).writes("summary.json", ZOO_SUMMARY),
     ));
     let job = dir.path().join("jobs").join("1");
-    let resolved = ytdlp(&runner, dir.path())
-        .resolve(&link(ZOO), &job, false, &Cancel::default())
-        .expect("a probe");
+    let resolved = probe(
+        &ytdlp(&runner, dir.path()),
+        ZOO,
+        &job,
+        false,
+        &DownloadRoute::Direct,
+        &Cancel::default(),
+    )
+    .expect("a probe");
     assert_eq!(resolved.info.title, "Me at the zoo");
     assert_eq!(resolved.info.duration, Some(19));
     // 25 formats, of which five are `-drc` twins.
@@ -86,7 +111,14 @@ fn probe_recorded(summary: &[u8], url: &str) -> Result<Resolved, Failure> {
     let transcript = Transcript::new(&[], 0).writes("summary.json", summary);
     let runner = Arc::new(ScriptedRunner::default().script(YTDLP, transcript));
     let job = dir.path().join("job");
-    ytdlp(&runner, dir.path()).resolve(&link(url), &job, false, &Cancel::default())
+    probe(
+        &ytdlp(&runner, dir.path()),
+        url,
+        &job,
+        false,
+        &DownloadRoute::Direct,
+        &Cancel::default(),
+    )
 }
 
 fn video_plan(info: &MediaInfo) -> String {
@@ -174,6 +206,7 @@ fn a_fetch_counts_both_parts_as_one_download_and_names_the_merged_file() {
         plan: &plan,
         source: &source,
         work_dir: &work,
+        route: &DownloadRoute::Direct,
     };
     let recorder = Recorder::default();
     let file = ytdlp(&runner, dir.path())
@@ -200,14 +233,15 @@ fn a_refusal_carries_its_kind_and_yt_dlps_words() {
     let dir = TempDir::new("ytdlp-refusal").expect("a temp folder");
     let line = "ERROR: [youtube] BaW_jenozKc: This video is unavailable";
     let runner = Arc::new(ScriptedRunner::default().script(YTDLP, Transcript::new(&[line], 1)));
-    let failure = ytdlp(&runner, dir.path())
-        .resolve(
-            &link("https://youtu.be/BaW_jenozKc"),
-            &dir.path().join("job"),
-            false,
-            &Cancel::default(),
-        )
-        .expect_err("a refusal");
+    let failure = probe(
+        &ytdlp(&runner, dir.path()),
+        "https://youtu.be/BaW_jenozKc",
+        &dir.path().join("job"),
+        false,
+        &DownloadRoute::Direct,
+        &Cancel::default(),
+    )
+    .expect_err("a refusal");
     assert_eq!(failure.kind, FailureKind::Unavailable);
     assert_eq!(failure.detail, line);
 }
@@ -225,8 +259,14 @@ fn a_cancel_ends_a_stalled_probe() {
             cancel.cancel();
         })
     };
-    let ended =
-        ytdlp(&runner, dir.path()).resolve(&link(ZOO), &dir.path().join("job"), false, &cancel);
+    let ended = probe(
+        &ytdlp(&runner, dir.path()),
+        ZOO,
+        &dir.path().join("job"),
+        false,
+        &DownloadRoute::Direct,
+        &cancel,
+    );
     assert!(ended.is_err());
     canceller.join().expect("the cancel thread ends");
 }
@@ -245,14 +285,15 @@ fn playlists_and_impersonation() {
     ));
     assert!(Resolver::accepts(&ytdlp, &link(ZOO)));
 
-    let resolved = ytdlp
-        .resolve(
-            &link(ZOO),
-            &dir.path().join("job"),
-            true,
-            &Cancel::default(),
-        )
-        .expect("a probe");
+    let resolved = probe(
+        &ytdlp,
+        ZOO,
+        &dir.path().join("job"),
+        true,
+        &DownloadRoute::Direct,
+        &Cancel::default(),
+    )
+    .expect("a probe");
     assert!(matches!(
         resolved.source,
         Source::Engine {
@@ -302,6 +343,7 @@ fn a_plain_file_goes_to_the_direct_fetcher_and_yt_dlp_takes_over_when_it_fails()
             plan: &plan,
             source: &source,
             work_dir: &work,
+            route: &DownloadRoute::Direct,
         };
         let file = ytdlp
             .fetch(request, &Recorder::default(), &Cancel::default())
@@ -318,7 +360,7 @@ fn a_plain_file_goes_to_the_direct_fetcher_and_yt_dlp_takes_over_when_it_fails()
 fn network_config_passes_proxy_cookies_and_redacts_failure_credentials() {
     use pastegrab_app::network::SharedNetwork;
     use pastegrab_domain::network::{
-        BrowserChoice, DetectedBrowser, NetworkConfig, ProxyMode, ProxyUrl,
+        BridgeMode, BrowserChoice, DetectedBrowser, NetworkConfig, ProxyMode, ProxyUrl,
     };
 
     let dir = TempDir::new("ytdlp-net").expect("a temp folder");
@@ -336,20 +378,22 @@ fn network_config_passes_proxy_cookies_and_redacts_failure_credentials() {
         NetworkConfig {
             proxy: ProxyMode::Manual(proxy),
             browser: BrowserChoice::Auto,
+            bridge: BridgeMode::Auto,
         },
         Arc::new(|| None),
         Arc::new(move || browsers.clone()),
     );
     let engine = Engine::new(PathBuf::from(YTDLP), dir.path().join("cache"));
     let ytdlp = YtDlp::with_network(Arc::clone(&runner) as _, engine, None, network);
-    let failure = ytdlp
-        .resolve(
-            &link(ZOO),
-            &dir.path().join("job"),
-            false,
-            &Cancel::default(),
-        )
-        .expect_err("proxy error");
+    let failure = probe(
+        &ytdlp,
+        ZOO,
+        &dir.path().join("job"),
+        false,
+        &DownloadRoute::Direct,
+        &Cancel::default(),
+    )
+    .expect_err("proxy error");
     assert_eq!(failure.kind, FailureKind::ProxyError);
     assert!(!failure.detail.contains("secret"));
     assert!(failure.detail.contains("http://***@127.0.0.1:8080"));
@@ -364,4 +408,233 @@ fn network_config_passes_proxy_cookies_and_redacts_failure_credentials() {
             .iter()
             .any(|(k, v)| k == "http_proxy" && v == "http://bob:secret@127.0.0.1:8080")
     );
+}
+
+mod bridge {
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use pastegrab_app::Cancel;
+    use pastegrab_app::network::{BridgeEndpoint, SharedNetwork};
+    use pastegrab_app::ports::{FetchRequest, Fetcher, ProcSpec, Resolver, Source};
+    use pastegrab_domain::job::FailureKind;
+    use pastegrab_domain::media::FormatId;
+    use pastegrab_domain::network::{
+        BrowserChoice, ConnectedBrowser, DetectedBrowser, DownloadRoute, NetworkConfig,
+    };
+    use pastegrab_domain::plan::FetchPlan;
+    use pastegrab_testkit::{FakeFetcher, MemFiles, ScriptedRunner, TempDir, Transcript};
+    use pastegrab_ytdlp::{Engine, YtDlp};
+
+    use super::{Recorder, YTDLP, ZOO, ZOO_SUMMARY, probe};
+
+    const BRIDGE: &str = "http://127.0.0.1:50123";
+    const TOKEN: &str = "0123456789abcdef";
+
+    fn network(connected: bool) -> SharedNetwork {
+        let chrome = DetectedBrowser {
+            id: "chrome".into(),
+            label: "Google Chrome".into(),
+            ytdlp_arg: "chrome".into(),
+            is_default: true,
+        };
+        let peer = ConnectedBrowser {
+            peer_id: "p1".into(),
+            browser_id: "chrome".into(),
+            browser_name: "Google Chrome".into(),
+            version: "0.5.0".into(),
+        };
+        SharedNetwork::new(
+            NetworkConfig {
+                browser: BrowserChoice::Auto,
+                ..NetworkConfig::default()
+            },
+            Arc::new(|| None),
+            Arc::new(move || vec![chrome.clone()]),
+        )
+        .with_bridge(
+            BridgeEndpoint {
+                url: BRIDGE.into(),
+                token: TOKEN.into(),
+                plugin_dir: PathBuf::from("/data/bridge/plugins"),
+            },
+            Arc::new(move || {
+                if connected {
+                    vec![peer.clone()]
+                } else {
+                    Vec::new()
+                }
+            }),
+            PathBuf::from("/data/bridge/extension"),
+        )
+    }
+
+    fn engine(dir: &Path) -> Engine {
+        Engine::new(PathBuf::from(YTDLP), dir.join("cache"))
+    }
+
+    fn probed(
+        network: SharedNetwork,
+        route: &DownloadRoute,
+    ) -> (Result<(), FailureKind>, Vec<ProcSpec>) {
+        let dir = TempDir::new("ytdlp-bridge").expect("a temp folder");
+        let runner = Arc::new(ScriptedRunner::default().script(
+            YTDLP,
+            Transcript::new(&[], 0).writes("summary.json", ZOO_SUMMARY),
+        ));
+        let ytdlp =
+            YtDlp::with_network(Arc::clone(&runner) as _, engine(dir.path()), None, network);
+        let result = probe(
+            &ytdlp,
+            ZOO,
+            &dir.path().join("job"),
+            true,
+            route,
+            &Cancel::default(),
+        )
+        .map(|_| ())
+        .map_err(|f| f.kind);
+        (result, runner.calls())
+    }
+
+    fn at(call: &ProcSpec, flag: &str) -> Option<usize> {
+        call.args.iter().position(|a| a == flag)
+    }
+
+    fn value<'a>(call: &'a ProcSpec, flag: &str) -> Option<&'a OsString> {
+        at(call, flag).and_then(|i| call.args.get(i + 1))
+    }
+
+    fn env<'a>(call: &'a ProcSpec, name: &str) -> Option<&'a OsString> {
+        call.env.iter().find(|(k, _)| k == name).map(|(_, v)| v)
+    }
+
+    #[test]
+    fn a_browser_route_runs_yt_dlp_through_the_plugin_with_the_bridge_as_its_only_way_out() {
+        let (result, calls) = probed(network(true), &DownloadRoute::Browser(None));
+        assert_eq!(result, Ok(()));
+        let call = &calls[0];
+        let cleared = at(call, "--no-plugin-dirs").expect("defaults cleared");
+        let added = at(call, "--plugin-dirs").expect("the bridge plugin");
+        assert!(cleared < added, "the plugin dir survives the clear");
+        assert_eq!(
+            value(call, "--plugin-dirs"),
+            Some(&OsString::from("/data/bridge/plugins"))
+        );
+        assert_eq!(value(call, "--proxy"), Some(&OsString::from(BRIDGE)));
+        assert_eq!(value(call, "--downloader"), Some(&OsString::from("native")));
+        assert_eq!(
+            at(call, "--cookies-from-browser"),
+            None,
+            "the browser has its own"
+        );
+        assert_eq!(
+            at(call, "--impersonate"),
+            None,
+            "the browser sends its own headers"
+        );
+        assert_eq!(
+            env(call, "PASTEGRAB_BRIDGE_URL"),
+            Some(&OsString::from(BRIDGE))
+        );
+        assert_eq!(
+            env(call, "PASTEGRAB_BRIDGE_TOKEN"),
+            Some(&OsString::from(TOKEN))
+        );
+        assert_eq!(env(call, "PASTEGRAB_BRIDGE_PEER"), None);
+        assert_eq!(env(call, "http_proxy"), Some(&OsString::from(BRIDGE)));
+        assert!(
+            !call
+                .args
+                .iter()
+                .any(|a| a.to_string_lossy().contains(TOKEN)),
+            "the token stays out of the command line"
+        );
+    }
+
+    #[test]
+    fn a_direct_route_never_loads_the_plugin() {
+        let (result, calls) = probed(network(true), &DownloadRoute::Direct);
+        assert_eq!(result, Ok(()));
+        let call = &calls[0];
+        assert_eq!(at(call, "--plugin-dirs"), None);
+        assert_eq!(env(call, "PASTEGRAB_BRIDGE_URL"), None);
+        assert_eq!(
+            value(call, "--cookies-from-browser"),
+            Some(&OsString::from("chrome"))
+        );
+    }
+
+    #[test]
+    fn without_a_browser_only_a_toolbar_click_waits_for_one() {
+        let (result, calls) = probed(network(false), &DownloadRoute::Browser(None));
+        assert_eq!(result, Err(FailureKind::BridgeUnavailable));
+        assert_eq!(calls.len(), 0, "nothing starts");
+
+        let (result, calls) = probed(network(false), &DownloadRoute::Browser(Some("p1".into())));
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            env(&calls[0], "PASTEGRAB_BRIDGE_PEER"),
+            Some(&OsString::from("p1"))
+        );
+
+        let (result, calls) = probed(SharedNetwork::default(), &DownloadRoute::Browser(None));
+        assert_eq!(result, Err(FailureKind::BridgeUnavailable));
+        assert_eq!(calls.len(), 0);
+    }
+
+    #[test]
+    fn a_browser_fetch_leaves_the_direct_fetcher_out() {
+        let dir = TempDir::new("ytdlp-bridge-fetch").expect("a temp folder");
+        let job = dir.path().join("job");
+        std::fs::create_dir_all(&job).expect("the job folder");
+        let info_json = job.join("probe.info.json");
+        let info = r#"{"formats": [{"format_id": "512kb", "protocol": "https",
+            "url": "https://archive.org/download/Cops1922/Cops1922_512kb.mp4", "http_headers": {}}]}"#;
+        std::fs::write(&info_json, info).expect("an info JSON");
+        let work = dir.path().join("work");
+        let media = work.join("Cops1922.mp4");
+        let transcript = Transcript::new(&[], 0)
+            .writes(&media, "media")
+            .writes("result.txt", format!("{}\n", media.display()));
+        let runner = Arc::new(ScriptedRunner::default().script(YTDLP, transcript));
+        let direct = FakeFetcher::new(MemFiles::default(), "download.mp4", vec![]);
+        let ytdlp = YtDlp::with_network(
+            Arc::clone(&runner) as _,
+            engine(dir.path()),
+            Some(Arc::new(direct)),
+            network(true),
+        );
+        let plan = FetchPlan {
+            format_ids: FormatId::parse("512kb").into_iter().collect(),
+            merge_into: None,
+            section: None,
+            expected_bytes: None,
+            encodes_video: false,
+        };
+        let source = Source::Engine {
+            info_json: info_json.clone(),
+            impersonate: false,
+        };
+        let request = FetchRequest {
+            plan: &plan,
+            source: &source,
+            work_dir: &work,
+            route: &DownloadRoute::Browser(None),
+        };
+        assert!(Fetcher::supports_route(&ytdlp, request.route));
+        assert!(Resolver::supports_route(&ytdlp, request.route));
+        let file = ytdlp
+            .fetch(request, &Recorder::default(), &Cancel::default())
+            .expect("a fetch");
+        assert_eq!(file, media, "yt-dlp fetched, not the direct client");
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            value(&calls[0], "--downloader"),
+            Some(&OsString::from("native"))
+        );
+        assert!(!info_json.exists(), "the info JSON can hold cookies");
+    }
 }

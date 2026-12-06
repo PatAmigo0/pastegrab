@@ -9,12 +9,18 @@ use pastegrab_app::queue::{
 };
 use pastegrab_domain::job::{FailureKind, JobId, JobState, Permits, Step};
 use pastegrab_domain::media::{Format, Protocol, VideoCodec, VideoStream};
-use pastegrab_domain::network::{BrowserChoice, NetworkConfig, ProxyMode, ProxyUrl};
+use pastegrab_domain::network::{
+    BridgeMode, BrowserChoice, DownloadRoute, NetworkConfig, ProxyMode, ProxyUrl,
+};
 use pastegrab_domain::plan::{Machine, PlanError, Section, Trim};
 use pastegrab_domain::profile::{HeightCap, ProfileKind};
 use pastegrab_testkit::media;
 
 fn queue() -> Queue {
+    queue_in(BridgeMode::Auto)
+}
+
+fn queue_in(bridge: BridgeMode) -> Queue {
     Queue::new(Settings {
         profile: ProfileKind::Video,
         machine: Machine { screen_height: 768 },
@@ -28,6 +34,7 @@ fn queue() -> Queue {
         downloads_override: None,
         proxy: ProxyMode::System,
         browser: BrowserChoice::None,
+        bridge,
         updates: UpdatePrefs::default(),
         telemetry: true,
         last_version: None,
@@ -40,6 +47,7 @@ fn paste(text: &str) -> Input {
         profile: None,
         section: None,
         hold: false,
+        route: DownloadRoute::Direct,
     })
 }
 
@@ -221,6 +229,7 @@ fn a_profile_that_finds_nothing_fails_the_job() {
         profile: Some(ProfileKind::Video),
         section: None,
         hold: false,
+        route: DownloadRoute::Direct,
     }));
     let mut sound_only = resolved("Track");
     sound_only.info.formats.retain(|f| f.video.is_none());
@@ -246,6 +255,7 @@ fn held(text: &str) -> Input {
         profile: None,
         section: None,
         hold: true,
+        route: DownloadRoute::Direct,
     })
 }
 
@@ -372,6 +382,7 @@ fn preferences_save_once_replan_held_jobs_and_start_queued_fetches() {
         downloads: 3,
         proxy: ProxyMode::Manual(proxy.clone()),
         browser: BrowserChoice::Auto,
+        bridge: BridgeMode::Auto,
         updates: UpdatePrefs {
             auto_check: false,
             notify: false,
@@ -384,6 +395,7 @@ fn preferences_save_once_replan_held_jobs_and_start_queued_fetches() {
     assert!(fx.contains(&Effect::Network(NetworkConfig {
         proxy: ProxyMode::Manual(proxy.clone()),
         browser: BrowserChoice::Auto,
+        bridge: BridgeMode::Auto,
     })));
     assert!(fx.contains(&Effect::Save(Choices {
         dest: Some(PathBuf::from("/videos")),
@@ -395,6 +407,7 @@ fn preferences_save_once_replan_held_jobs_and_start_queued_fetches() {
         downloads: Some(3),
         proxy: Some(ProxyMode::Manual(proxy)),
         browser: Some(BrowserChoice::Auto),
+        bridge: None,
         auto_update: Some(false),
         update_notifications: Some(false),
         telemetry: Some(false),
@@ -418,6 +431,7 @@ fn preferences_save_once_replan_held_jobs_and_start_queued_fetches() {
         downloads: 3,
         proxy: ProxyMode::System,
         browser: BrowserChoice::None,
+        bridge: BridgeMode::Auto,
         updates: UpdatePrefs::default(),
         telemetry: true,
     }));
@@ -481,4 +495,237 @@ fn pasting_a_failed_link_retries_in_place_and_section_fallback_trims_locally() {
             length: std::time::Duration::from_secs(20),
         })
     );
+}
+
+fn probe_route(fx: &[Effect]) -> Option<DownloadRoute> {
+    fx.iter().find_map(|e| match e {
+        Effect::Start(_, Task::Probe(t)) => Some(t.route.clone()),
+        _ => None,
+    })
+}
+
+fn fetch_task(fx: &[Effect]) -> Option<pastegrab_app::queue::FetchTask> {
+    fx.iter().find_map(|e| match e {
+        Effect::Start(_, Task::Fetch(t)) => Some(t.clone()),
+        _ => None,
+    })
+}
+
+fn failed(kind: FailureKind) -> Outcome {
+    Outcome::Probed(Err(Failure::new(kind, "refused")))
+}
+
+fn toolbar(text: &str, peer: &str, section: Option<Section>) -> Input {
+    Input::Paste(Paste {
+        text: text.into(),
+        profile: None,
+        section,
+        hold: false,
+        route: DownloadRoute::Browser(Some(peer.into())),
+    })
+}
+
+#[expect(clippy::expect_used, reason = "a fixed, valid range")]
+fn ten_to_thirty() -> Section {
+    Section::new(
+        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(30),
+    )
+    .expect("section")
+}
+
+fn preferences(bridge: BridgeMode) -> Preferences {
+    Preferences {
+        clipboard: true,
+        close_to_tray: false,
+        height_cap: HeightCap::Screen,
+        downloads: 2,
+        proxy: ProxyMode::System,
+        browser: BrowserChoice::None,
+        bridge,
+        updates: UpdatePrefs::default(),
+        telemetry: true,
+    }
+}
+
+#[test]
+fn auto_mode_tries_a_connected_browser_once_after_a_geo_block() {
+    let mut q = queue();
+    q.handle(Input::BridgeStatus(true));
+    q.handle(paste("https://olympics.com/ru/video/some-race"));
+    let fx = q.handle(Input::Done(JobId(1), failed(FailureKind::GeoBlocked)));
+    assert_eq!(probe_route(&fx), Some(DownloadRoute::Browser(None)));
+    assert!(
+        !fx.iter()
+            .any(|e| matches!(e, Effect::Show(ViewUpdate::Failed { .. }))),
+        "the person sees the retry, not the block"
+    );
+    let fx = q.handle(Input::Done(JobId(1), failed(FailureKind::GeoBlocked)));
+    assert_eq!(started(&fx), [], "one browser attempt");
+    assert_eq!(q.states()[0].1, JobState::Failed(FailureKind::GeoBlocked));
+}
+
+#[test]
+fn auto_mode_without_a_browser_shows_the_block() {
+    let mut q = queue();
+    q.handle(paste("https://olympics.com/ru/video/some-race"));
+    let fx = q.handle(Input::Done(JobId(1), failed(FailureKind::NeedsLogin)));
+    assert_eq!(started(&fx), []);
+    assert_eq!(q.states()[0].1, JobState::Failed(FailureKind::NeedsLogin));
+
+    q.handle(Input::BridgeStatus(true));
+    q.handle(Input::BridgeStatus(false));
+    q.handle(Input::Retry(JobId(1)));
+    let fx = q.handle(Input::Done(JobId(1), failed(FailureKind::BotCheck)));
+    assert_eq!(started(&fx), [], "the browser left again");
+}
+
+#[test]
+fn a_bot_wall_tries_impersonation_before_the_browser() {
+    let mut q = queue();
+    q.handle(Input::BridgeStatus(true));
+    q.handle(paste("https://olympics.com/ru/video/some-race"));
+    let fx = q.handle(Input::Done(JobId(1), failed(FailureKind::BotWall)));
+    assert_eq!(probe_route(&fx), Some(DownloadRoute::Direct));
+    let fx = q.handle(Input::Done(JobId(1), failed(FailureKind::BotWall)));
+    assert_eq!(probe_route(&fx), Some(DownloadRoute::Browser(None)));
+}
+
+#[test]
+fn always_mode_takes_every_step_through_a_browser_and_cuts_the_fragment_locally() {
+    let mut q = queue_in(BridgeMode::Always);
+    let fx = q.handle(Input::Paste(Paste {
+        text: "https://olympics.com/ru/video/some-race".into(),
+        profile: None,
+        section: Some(ten_to_thirty()),
+        hold: false,
+        route: DownloadRoute::Direct,
+    }));
+    assert_eq!(probe_route(&fx), Some(DownloadRoute::Browser(None)));
+    let fx = q.handle(Input::Done(JobId(1), Outcome::Probed(Ok(resolved("Race")))));
+    let fetch = fetch_task(&fx).expect("a fetch");
+    assert_eq!(fetch.route, DownloadRoute::Browser(None));
+    assert_eq!(fetch.plan.section, None, "ffmpeg never fetches");
+    let fx = q.handle(Input::Done(
+        JobId(1),
+        Outcome::Fetched(Ok(PathBuf::from("/videos/.pastegrab-1/a.mp4"))),
+    ));
+    let convert = fx.iter().find_map(|e| match e {
+        Effect::Start(_, Task::Convert(t)) => Some(t.trim),
+        _ => None,
+    });
+    assert_eq!(
+        convert.flatten(),
+        Some(Trim {
+            start: std::time::Duration::from_secs(10),
+            length: std::time::Duration::from_secs(20),
+        })
+    );
+}
+
+#[test]
+fn always_mode_keeps_the_toolbar_browser_and_never_falls_back_to_direct() {
+    let mut q = queue_in(BridgeMode::Always);
+    let fx = q.handle(toolbar(
+        "https://olympics.com/ru/video/some-race",
+        "p1",
+        None,
+    ));
+    assert_eq!(
+        probe_route(&fx),
+        Some(DownloadRoute::Browser(Some("p1".into())))
+    );
+    let fx = q.handle(Input::Done(
+        JobId(1),
+        failed(FailureKind::BridgeUnavailable),
+    ));
+    assert_eq!(started(&fx), []);
+    let fx = q.handle(Input::Retry(JobId(1)));
+    assert_eq!(
+        probe_route(&fx),
+        Some(DownloadRoute::Browser(Some("p1".into())))
+    );
+}
+
+#[test]
+fn off_mode_keeps_toolbar_links_direct_and_never_falls_back() {
+    let mut q = queue_in(BridgeMode::Off);
+    q.handle(Input::BridgeStatus(true));
+    let fx = q.handle(toolbar(
+        "https://olympics.com/ru/video/some-race",
+        "p1",
+        None,
+    ));
+    assert_eq!(probe_route(&fx), Some(DownloadRoute::Direct));
+    let fx = q.handle(Input::Done(JobId(1), failed(FailureKind::GeoBlocked)));
+    assert_eq!(started(&fx), []);
+    assert_eq!(q.states()[0].1, JobState::Failed(FailureKind::GeoBlocked));
+}
+
+#[test]
+fn a_toolbar_link_keeps_its_browser_and_a_retry_through_the_browser_comes_back_direct() {
+    let mut q = queue();
+    let fx = q.handle(toolbar(
+        "https://olympics.com/ru/video/some-race",
+        "p1",
+        None,
+    ));
+    assert_eq!(
+        probe_route(&fx),
+        Some(DownloadRoute::Browser(Some("p1".into())))
+    );
+
+    q.handle(paste("https://youtu.be/AAAAAAAAAAA"));
+    q.handle(Input::Done(JobId(2), failed(FailureKind::Unavailable)));
+    let fx = q.handle(Input::RetryViaBrowser(JobId(2)));
+    assert_eq!(probe_route(&fx), Some(DownloadRoute::Browser(None)));
+    q.handle(Input::Done(JobId(2), failed(FailureKind::Unavailable)));
+    let fx = q.handle(Input::Retry(JobId(2)));
+    assert_eq!(probe_route(&fx), Some(DownloadRoute::Direct));
+}
+
+#[test]
+fn a_retry_leaves_a_running_job_alone() {
+    let mut q = queue();
+    q.handle(paste("https://youtu.be/AAAAAAAAAAA"));
+    q.handle(Input::Done(JobId(1), Outcome::Probed(Ok(resolved("Race")))));
+    assert_eq!(q.states()[0].1, JobState::Fetching);
+    assert_eq!(q.handle(Input::RetryViaBrowser(JobId(1))), []);
+    assert_eq!(q.handle(Input::Retry(JobId(1))), []);
+    let fx = q.handle(Input::Done(
+        JobId(1),
+        Outcome::Fetched(Ok(PathBuf::from("/videos/.pastegrab-1/a.mp4"))),
+    ));
+    assert_eq!(started(&fx), [(JobId(1), Step::Convert)]);
+}
+
+#[test]
+fn switching_to_always_plans_a_held_fragment_for_a_local_cut_and_saves_the_mode() {
+    let mut q = queue();
+    q.handle(held("https://youtu.be/AAAAAAAAAAA"));
+    q.handle(Input::Done(JobId(1), Outcome::Probed(Ok(resolved("Race")))));
+    let fx = q.handle(Input::Section(JobId(1), Some(ten_to_thirty())));
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        Effect::Show(ViewUpdate::Planned { plan, .. }) if plan.section.is_some()
+    )));
+
+    let fx = q.handle(Input::Preferences(preferences(BridgeMode::Always)));
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        Effect::Show(ViewUpdate::Planned { plan, .. }) if plan.section.is_none()
+    )));
+    assert!(fx.contains(&Effect::Network(NetworkConfig {
+        proxy: ProxyMode::System,
+        browser: BrowserChoice::None,
+        bridge: BridgeMode::Always,
+    })));
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        Effect::Save(choices) if choices.bridge == Some(BridgeMode::Always)
+    )));
+    let fx = q.handle(Input::Start(JobId(1)));
+    let fetch = fetch_task(&fx).expect("a fetch");
+    assert_eq!(fetch.route, DownloadRoute::Browser(None));
+    assert_eq!(fetch.plan.section, None);
 }

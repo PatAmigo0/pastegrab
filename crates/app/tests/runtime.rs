@@ -18,13 +18,34 @@ use pastegrab_app::steps::Ports;
 use pastegrab_app::{Cancel, Failure};
 use pastegrab_domain::job::{FailureKind, JobId, JobState, Permits};
 use pastegrab_domain::media::FileProbe;
-use pastegrab_domain::network::{BrowserChoice, ProxyMode};
+use pastegrab_domain::network::{BridgeMode, BrowserChoice, DownloadRoute, ProxyMode};
 use pastegrab_domain::plan::Machine;
 use pastegrab_domain::profile::{HeightCap, ProfileKind};
 use pastegrab_testkit::{
     FakeFetcher, FakeProbe, FakeResolver, FakeTranscoder, MemFiles, RecordingView, media,
     mp4_probe, webm_probe,
 };
+
+fn settings(bridge: BridgeMode) -> Settings {
+    Settings {
+        profile: ProfileKind::Video,
+        machine: Machine { screen_height: 768 },
+        dest: PathBuf::from("/videos"),
+        data: PathBuf::from("/data"),
+        permits: Permits::DEFAULT,
+        tutorial: 0,
+        clipboard: true,
+        close_to_tray: false,
+        height_cap: HeightCap::Screen,
+        downloads_override: None,
+        proxy: ProxyMode::System,
+        browser: BrowserChoice::None,
+        bridge,
+        updates: UpdatePrefs::default(),
+        telemetry: true,
+        last_version: None,
+    }
+}
 
 struct Run {
     states: Vec<(JobId, JobState)>,
@@ -54,23 +75,7 @@ fn run(text: &str, probe: FileProbe, fetch_failures: Vec<Result<(), Failure>>) -
         settings: None,
         network: SharedNetwork::default(),
     };
-    let queue = Queue::new(Settings {
-        profile: ProfileKind::Video,
-        machine: Machine { screen_height: 768 },
-        dest: PathBuf::from("/videos"),
-        data: PathBuf::from("/data"),
-        permits: Permits::DEFAULT,
-        tutorial: 0,
-        clipboard: true,
-        close_to_tray: false,
-        height_cap: HeightCap::Screen,
-        downloads_override: None,
-        proxy: ProxyMode::System,
-        browser: BrowserChoice::None,
-        updates: UpdatePrefs::default(),
-        telemetry: true,
-        last_version: None,
-    });
+    let queue = Queue::new(settings(BridgeMode::Auto));
     let view = Arc::new(RecordingView::default());
     let (handle, thread) = runtime::start(queue, Arc::new(ports), view.clone(), true);
     assert!(handle.send(Input::Paste(Paste {
@@ -78,6 +83,7 @@ fn run(text: &str, probe: FileProbe, fetch_failures: Vec<Result<(), Failure>>) -
         profile: None,
         section: None,
         hold: false,
+        route: DownloadRoute::Direct,
     })));
     drop(handle);
     let states = thread.join().expect("the queue thread ends");
@@ -196,23 +202,7 @@ fn cancelling_a_running_fetch_cleans_working_folders_after_worker_exits() {
         settings: None,
         network: SharedNetwork::default(),
     };
-    let queue = Queue::new(Settings {
-        profile: ProfileKind::Video,
-        machine: Machine { screen_height: 768 },
-        dest: PathBuf::from("/videos"),
-        data: PathBuf::from("/data"),
-        permits: Permits::DEFAULT,
-        tutorial: 0,
-        clipboard: true,
-        close_to_tray: false,
-        height_cap: HeightCap::Screen,
-        downloads_override: None,
-        proxy: ProxyMode::System,
-        browser: BrowserChoice::None,
-        updates: UpdatePrefs::default(),
-        telemetry: true,
-        last_version: None,
-    });
+    let queue = Queue::new(settings(BridgeMode::Auto));
     let view = Arc::new(RecordingView::default());
     let (handle, thread) = runtime::start(queue, Arc::new(ports), view, true);
     assert!(handle.send(Input::Paste(Paste {
@@ -220,6 +210,7 @@ fn cancelling_a_running_fetch_cleans_working_folders_after_worker_exits() {
         profile: None,
         section: None,
         hold: false,
+        route: DownloadRoute::Direct,
     })));
     started_rx
         .recv_timeout(Duration::from_secs(5))
@@ -256,23 +247,7 @@ fn cancelling_a_held_job_removes_its_probe_folder_right_away() {
         settings: None,
         network: SharedNetwork::default(),
     };
-    let queue = Queue::new(Settings {
-        profile: ProfileKind::Video,
-        machine: Machine { screen_height: 768 },
-        dest: PathBuf::from("/videos"),
-        data: PathBuf::from("/data"),
-        permits: Permits::DEFAULT,
-        tutorial: 0,
-        clipboard: true,
-        close_to_tray: false,
-        height_cap: HeightCap::Screen,
-        downloads_override: None,
-        proxy: ProxyMode::System,
-        browser: BrowserChoice::None,
-        updates: UpdatePrefs::default(),
-        telemetry: true,
-        last_version: None,
-    });
+    let queue = Queue::new(settings(BridgeMode::Auto));
     let view = Arc::new(RecordingView::default());
     let (handle, thread) = runtime::start(queue, Arc::new(ports), view.clone(), false);
     assert!(handle.send(Input::Paste(Paste {
@@ -280,6 +255,7 @@ fn cancelling_a_held_job_removes_its_probe_folder_right_away() {
         profile: None,
         section: None,
         hold: true,
+        route: DownloadRoute::Direct,
     })));
     let deadline = Instant::now() + Duration::from_secs(5);
     while !view.updates().iter().any(|u| {
@@ -328,23 +304,7 @@ fn shutdown_stops_running_fetch_and_cleans_before_exit() {
         settings: None,
         network: SharedNetwork::default(),
     };
-    let queue = Queue::new(Settings {
-        profile: ProfileKind::Video,
-        machine: Machine { screen_height: 768 },
-        dest: PathBuf::from("/videos"),
-        data: PathBuf::from("/data"),
-        permits: Permits::DEFAULT,
-        tutorial: 0,
-        clipboard: true,
-        close_to_tray: false,
-        height_cap: HeightCap::Screen,
-        downloads_override: None,
-        proxy: ProxyMode::System,
-        browser: BrowserChoice::None,
-        updates: UpdatePrefs::default(),
-        telemetry: true,
-        last_version: None,
-    });
+    let queue = Queue::new(settings(BridgeMode::Auto));
     let view = Arc::new(RecordingView::default());
     let (handle, thread) = runtime::start(queue, Arc::new(ports), view, false);
     assert!(handle.send(Input::Paste(Paste {
@@ -352,6 +312,7 @@ fn shutdown_stops_running_fetch_and_cleans_before_exit() {
         profile: None,
         section: None,
         hold: false,
+        route: DownloadRoute::Direct,
     })));
     started_rx
         .recv_timeout(Duration::from_secs(5))
@@ -360,5 +321,93 @@ fn shutdown_stops_running_fetch_and_cleans_before_exit() {
     let states = thread.join().expect("the queue thread ends");
     assert_eq!(states, [(JobId(1), JobState::Cancelled)]);
     assert!(still_present_on_exit.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(files.all(), Vec::<PathBuf>::new());
+}
+
+fn resolved_from(title: &str, source: Source) -> Resolved {
+    Resolved {
+        info: media(title),
+        source,
+    }
+}
+
+fn engine_source() -> Source {
+    Source::Engine {
+        info_json: PathBuf::from("/data/jobs/1/probe.info.json"),
+        impersonate: false,
+    }
+}
+
+fn run_always(ports: Ports) -> Vec<(JobId, JobState)> {
+    let view = Arc::new(RecordingView::default());
+    let queue = Queue::new(settings(BridgeMode::Always));
+    let (handle, thread) = runtime::start(queue, Arc::new(ports), view, true);
+    assert!(handle.send(Input::Paste(Paste {
+        text: "https://olympics.com/ru/video/some-race".into(),
+        profile: None,
+        section: None,
+        hold: false,
+        route: DownloadRoute::Direct,
+    })));
+    drop(handle);
+    thread.join().expect("the queue thread ends")
+}
+
+#[test]
+fn a_browser_route_passes_over_adapters_that_would_connect_directly() {
+    let files = MemFiles::default();
+    let ports = Ports {
+        resolvers: vec![
+            Box::new(FakeResolver::new(vec![Err(Failure::new(
+                FailureKind::DiskFull,
+                "a direct resolver ran",
+            ))])),
+            Box::new(
+                FakeResolver::new(vec![Ok(resolved_from("Bridge", engine_source()))])
+                    .through_browsers(),
+            ),
+        ],
+        fetchers: vec![
+            Box::new(FakeFetcher::new(
+                files.clone(),
+                "direct.mp4",
+                vec![Err(Failure::new(
+                    FailureKind::DiskFull,
+                    "a direct fetcher ran",
+                ))],
+            )),
+            Box::new(FakeFetcher::new(files.clone(), "bridge.mp4", vec![]).through_browsers()),
+        ],
+        probe: Box::new(FakeProbe(mp4_probe())),
+        transcoder: Box::new(FakeTranscoder::new(files.clone())),
+        files: Box::new(files.clone()),
+        settings: None,
+        network: SharedNetwork::default(),
+    };
+    assert_eq!(run_always(ports), [(JobId(1), JobState::Done)]);
+    assert_eq!(files.all(), [PathBuf::from("/videos/Bridge.mp4")]);
+}
+
+#[test]
+fn a_source_no_browser_fetcher_takes_is_probed_again_then_given_up() {
+    let files = MemFiles::default();
+    let direct = Source::Direct {
+        url: "https://example.org/a.mp4".into(),
+    };
+    let ports = Ports {
+        resolvers: vec![Box::new(
+            FakeResolver::new(vec![Ok(resolved_from("Plain", direct))]).through_browsers(),
+        )],
+        fetchers: vec![Box::new(FakeFetcher::new(files.clone(), "a.mp4", vec![]))],
+        probe: Box::new(FakeProbe(mp4_probe())),
+        transcoder: Box::new(FakeTranscoder::new(files.clone())),
+        files: Box::new(files.clone()),
+        settings: None,
+        network: SharedNetwork::default(),
+    };
+    assert_eq!(
+        run_always(ports),
+        [(JobId(1), JobState::Failed(FailureKind::Expired))]
+    );
     assert_eq!(files.all(), Vec::<PathBuf>::new());
 }

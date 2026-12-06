@@ -1,8 +1,12 @@
 //! Shared runtime network configuration read by resolvers, fetchers and update downloads.
 
+use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use pastegrab_domain::network::{DetectedBrowser, NetworkConfig, ProxyMode, ProxyUrl};
+use pastegrab_domain::network::{
+    BrowserChoice, ConnectedBrowser, DetectedBrowser, NetworkConfig, ProxyMode, ProxyUrl,
+};
 
 /// Resolved proxy routing for a single network operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,8 +58,36 @@ pub struct EffectiveNetwork {
     pub cookies_from_browser: Option<String>,
 }
 
+/// Where yt-dlp reaches the running browser bridge.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BridgeEndpoint {
+    /// `http://127.0.0.1:<port>`.
+    pub url: String,
+    /// The session token the bridge checks.
+    pub token: String,
+    /// The folder yt-dlp's `--plugin-dirs` searches for the bridge plugin.
+    pub plugin_dir: PathBuf,
+}
+
+impl fmt::Debug for BridgeEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BridgeEndpoint")
+            .field("url", &self.url)
+            .field("token", &"<redacted>")
+            .field("plugin_dir", &self.plugin_dir)
+            .finish()
+    }
+}
+
 type SystemProxyProbe = Arc<dyn Fn() -> Option<ProxyUrl> + Send + Sync>;
 type BrowserProbe = Arc<dyn Fn() -> Vec<DetectedBrowser> + Send + Sync>;
+type ConnectedProbe = Arc<dyn Fn() -> Vec<ConnectedBrowser> + Send + Sync>;
+
+struct BridgeLink {
+    endpoint: BridgeEndpoint,
+    connected: ConnectedProbe,
+    extension_dir: PathBuf,
+}
 
 /// Thread-safe handle to live network preferences plus OS proxy and browser probes.
 #[derive(Clone)]
@@ -63,6 +95,7 @@ pub struct SharedNetwork {
     config: Arc<RwLock<NetworkConfig>>,
     system_proxy: SystemProxyProbe,
     browsers: BrowserProbe,
+    bridge: Option<Arc<BridgeLink>>,
 }
 
 impl Default for SharedNetwork {
@@ -83,6 +116,7 @@ impl SharedNetwork {
             config: Arc::new(RwLock::new(initial)),
             system_proxy,
             browsers,
+            bridge: None,
         }
     }
 
@@ -90,6 +124,23 @@ impl SharedNetwork {
     #[must_use]
     pub fn fixed(initial: NetworkConfig) -> Self {
         Self::new(initial, Arc::new(|| None), Arc::new(Vec::new))
+    }
+
+    /// Adds the running browser bridge: where yt-dlp reaches it, which browsers are connected
+    /// right now, and the folder with the extension to load into a browser.
+    #[must_use]
+    pub fn with_bridge(
+        mut self,
+        endpoint: BridgeEndpoint,
+        connected: ConnectedProbe,
+        extension_dir: PathBuf,
+    ) -> Self {
+        self.bridge = Some(Arc::new(BridgeLink {
+            endpoint,
+            connected,
+            extension_dir,
+        }));
+        self
     }
 
     /// Replaces the active preferences for subsequent steps.
@@ -134,17 +185,61 @@ impl SharedNetwork {
             cookies_from_browser,
         }
     }
+
+    /// The running browser bridge, when this run has one.
+    #[must_use]
+    pub fn bridge(&self) -> Option<&BridgeEndpoint> {
+        self.bridge.as_deref().map(|link| &link.endpoint)
+    }
+
+    /// Browsers whose extension is connected to the bridge now, most recently active first.
+    #[must_use]
+    pub fn connected_browsers(&self) -> Vec<ConnectedBrowser> {
+        self.bridge
+            .as_deref()
+            .map_or_else(Vec::new, |link| (link.connected)())
+    }
+
+    /// Whether any browser's extension is connected to the bridge now.
+    #[must_use]
+    pub fn has_connected_browser(&self) -> bool {
+        !self.connected_browsers().is_empty()
+    }
+
+    /// The folder with the browser extension to load, when this run has a bridge.
+    #[must_use]
+    pub fn extension_dir(&self) -> Option<&Path> {
+        self.bridge
+            .as_deref()
+            .map(|link| link.extension_dir.as_path())
+    }
+
+    /// The browser that bridge fetches prefer: the one chosen for login, else none.
+    #[must_use]
+    pub fn preferred_browser_id(&self) -> Option<String> {
+        match self.config().browser {
+            BrowserChoice::None => None,
+            BrowserChoice::Id(id) => Some(id),
+            BrowserChoice::Auto => self
+                .detected_browsers()
+                .into_iter()
+                .find(|b| b.is_default)
+                .map(|b| b.id),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     use pastegrab_domain::network::{
-        BrowserChoice, DetectedBrowser, NetworkConfig, ProxyMode, ProxyUrl,
+        BridgeMode, BrowserChoice, ConnectedBrowser, DetectedBrowser, NetworkConfig, ProxyMode,
+        ProxyUrl,
     };
 
-    use super::{EffectiveProxy, SharedNetwork};
+    use super::{BridgeEndpoint, EffectiveProxy, SharedNetwork};
 
     #[test]
     fn resolves_system_direct_manual_and_detected_browsers() {
@@ -170,6 +265,7 @@ mod tests {
         net.set(NetworkConfig {
             proxy: ProxyMode::Direct,
             browser: BrowserChoice::Auto,
+            bridge: BridgeMode::Auto,
         });
         let eff = net.effective();
         assert!(eff.proxy.is_direct());
@@ -177,13 +273,50 @@ mod tests {
             eff.cookies_from_browser.as_deref(),
             Some("chromium:C:\\Yandex\\Default")
         );
+        assert_eq!(net.preferred_browser_id().as_deref(), Some("yandex"));
 
         net.set(NetworkConfig {
             proxy: ProxyMode::Manual(manual.clone()),
             browser: BrowserChoice::None,
+            bridge: BridgeMode::Off,
         });
         let eff = net.effective();
         assert!(eff.proxy.is_socks());
         assert_eq!(eff.proxy.url(), Some(&manual));
+        assert_eq!(net.preferred_browser_id(), None);
+    }
+
+    #[test]
+    fn the_bridge_reports_its_browsers_and_keeps_its_token_out_of_debug_output() {
+        let plain = SharedNetwork::default();
+        assert_eq!(plain.bridge(), None);
+        assert!(!plain.has_connected_browser());
+        assert_eq!(plain.extension_dir(), None);
+
+        let edge = ConnectedBrowser {
+            peer_id: "p1".into(),
+            browser_id: "edge".into(),
+            browser_name: "Microsoft Edge".into(),
+            version: "0.5.0".into(),
+        };
+        let endpoint = BridgeEndpoint {
+            url: "http://127.0.0.1:50123".into(),
+            token: "0123456789abcdef".into(),
+            plugin_dir: PathBuf::from("C:\\data\\bridge\\plugins"),
+        };
+        let net = SharedNetwork::default().with_bridge(
+            endpoint.clone(),
+            Arc::new(move || vec![edge.clone()]),
+            PathBuf::from("C:\\data\\bridge\\extension"),
+        );
+        assert_eq!(net.bridge(), Some(&endpoint));
+        assert!(net.has_connected_browser());
+        assert_eq!(net.connected_browsers()[0].browser_id, "edge");
+        assert_eq!(
+            net.extension_dir(),
+            Some(Path::new("C:\\data\\bridge\\extension"))
+        );
+        let shown = format!("{endpoint:?}");
+        assert!(!shown.contains("0123456789abcdef"), "{shown}");
     }
 }

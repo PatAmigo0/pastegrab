@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pastegrab_app::ports::{
-    Choices, FetchRequest, Fetcher, Files, MediaProbe, Phase, Progress, ProgressSink, Resolved,
-    Resolver, SettingsStore, Source, Transcoder, View, ViewUpdate,
+    Choices, FetchRequest, Fetcher, Files, MediaProbe, Phase, ProbeRequest, Progress, ProgressSink,
+    Resolved, Resolver, SettingsStore, Source, Transcoder, View, ViewUpdate,
 };
 use pastegrab_app::{Cancel, Failure};
 use pastegrab_domain::job::JobId;
@@ -24,6 +24,7 @@ use pastegrab_domain::media::{
     AudioCodec, AudioStream, Family, FileProbe, Format, MediaInfo, ProbedVideo, Protocol,
     VideoCodec, VideoStream,
 };
+use pastegrab_domain::network::DownloadRoute;
 use pastegrab_domain::plan::Convert;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -98,18 +99,30 @@ impl Files for MemFiles {
 /// Answers every link from a script of results.
 pub struct FakeResolver {
     answers: Mutex<VecDeque<Result<Resolved, Failure>>>,
+    browser: bool,
     /// Each call's URL and whether it asked for impersonation.
     pub calls: Mutex<Vec<(String, bool)>>,
+    /// Each call's route.
+    pub routes: Mutex<Vec<DownloadRoute>>,
 }
 
 impl FakeResolver {
-    /// Answers in order, repeating the last answer.
+    /// Answers in order, repeating the last answer; takes direct routes only.
     #[must_use]
     pub fn new(answers: Vec<Result<Resolved, Failure>>) -> Self {
         Self {
             answers: Mutex::new(answers.into()),
+            browser: false,
             calls: Mutex::default(),
+            routes: Mutex::default(),
         }
+    }
+
+    /// Takes browser routes as well.
+    #[must_use]
+    pub const fn through_browsers(mut self) -> Self {
+        self.browser = true;
+        self
     }
 }
 
@@ -118,14 +131,13 @@ impl Resolver for FakeResolver {
         true
     }
 
-    fn resolve(
-        &self,
-        link: &Link,
-        _: &Path,
-        impersonate: bool,
-        _: &Cancel,
-    ) -> Result<Resolved, Failure> {
-        lock(&self.calls).push((link.url.to_string(), impersonate));
+    fn supports_route(&self, route: &DownloadRoute) -> bool {
+        self.browser || !route.is_browser()
+    }
+
+    fn resolve(&self, request: ProbeRequest<'_>, _: &Cancel) -> Result<Resolved, Failure> {
+        lock(&self.calls).push((request.link.url.to_string(), request.impersonate));
+        lock(&self.routes).push(request.route.clone());
         next(&self.answers).unwrap_or_else(|| Err(Failure::internal("no scripted answer")))
     }
 }
@@ -135,10 +147,14 @@ pub struct FakeFetcher {
     files: MemFiles,
     name: String,
     answers: Mutex<VecDeque<Result<(), Failure>>>,
+    browser: bool,
+    /// Each call's route.
+    pub routes: Mutex<Vec<DownloadRoute>>,
 }
 
 impl FakeFetcher {
-    /// Downloads to `<work dir>/<name>`, failing first with the scripted failures.
+    /// Downloads to `<work dir>/<name>`, failing first with the scripted failures; takes direct
+    /// routes only.
     #[must_use]
     pub fn new(files: MemFiles, name: &str, answers: Vec<Result<(), Failure>>) -> Self {
         let mut answers: VecDeque<_> = answers.into();
@@ -147,7 +163,16 @@ impl FakeFetcher {
             files,
             name: name.to_owned(),
             answers: Mutex::new(answers),
+            browser: false,
+            routes: Mutex::default(),
         }
+    }
+
+    /// Takes browser routes as well.
+    #[must_use]
+    pub const fn through_browsers(mut self) -> Self {
+        self.browser = true;
+        self
     }
 }
 
@@ -156,12 +181,17 @@ impl Fetcher for FakeFetcher {
         true
     }
 
+    fn supports_route(&self, route: &DownloadRoute) -> bool {
+        self.browser || !route.is_browser()
+    }
+
     fn fetch(
         &self,
         request: FetchRequest<'_>,
         progress: &dyn ProgressSink,
         _: &Cancel,
     ) -> Result<PathBuf, Failure> {
+        lock(&self.routes).push(request.route.clone());
         let answer = lock(&self.answers).pop_front().unwrap_or(Ok(()));
         answer?;
         progress.report(

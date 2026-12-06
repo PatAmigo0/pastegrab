@@ -34,6 +34,8 @@ pub enum FailureKind {
     DrmProtected,
     /// The configured or system proxy refused the connection.
     ProxyError,
+    /// Browser-bridge routing was requested, but no browser extension is connected.
+    BridgeUnavailable,
     /// A live stream that hasn't started.
     NotStarted,
     /// No video on the page.

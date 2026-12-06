@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use pastegrab_domain::job::{JobId, JobState};
 use pastegrab_domain::link::Link;
 use pastegrab_domain::media::{FileProbe, MediaInfo};
-use pastegrab_domain::network::{BrowserChoice, ProxyMode};
+use pastegrab_domain::network::{BridgeMode, BrowserChoice, DownloadRoute, ProxyMode};
 use pastegrab_domain::plan::{Convert, FetchPlan, PlanError};
 use pastegrab_domain::profile::{HeightCap, ProfileKind};
 
@@ -130,23 +130,36 @@ pub struct Resolved {
     pub source: Source,
 }
 
+/// What a probe needs.
+#[derive(Debug, Clone, Copy)]
+pub struct ProbeRequest<'a> {
+    /// The link.
+    pub link: &'a Link,
+    /// The job's own folder for the engine's output.
+    pub work_dir: &'a Path,
+    /// Impersonate a browser, after a bot filter refused the plain client.
+    pub impersonate: bool,
+    /// Directly, or through a browser's extension.
+    pub route: &'a DownloadRoute,
+}
+
 /// Turns a link into a format list.
 pub trait Resolver: Send + Sync {
     /// Whether this resolver handles `link`; offline, no I/O.
     fn accepts(&self, link: &Link) -> bool;
 
-    /// Asks the site what `link` offers, keeping working files in `work_dir`.
+    /// Whether this resolver can take `route`. Only one built for the browser bridge says yes
+    /// to a browser route, so nothing else ever connects directly in its place.
+    fn supports_route(&self, route: &DownloadRoute) -> bool {
+        !route.is_browser()
+    }
+
+    /// Asks the site what the request's link offers, keeping working files in its folder.
     ///
     /// # Errors
     ///
     /// A failure kind from the engine's output, `Unsupported` for a page without media.
-    fn resolve(
-        &self,
-        link: &Link,
-        work_dir: &Path,
-        impersonate: bool,
-        cancel: &Cancel,
-    ) -> Result<Resolved, Failure>;
+    fn resolve(&self, request: ProbeRequest<'_>, cancel: &Cancel) -> Result<Resolved, Failure>;
 }
 
 /// What a fetch needs.
@@ -158,12 +171,20 @@ pub struct FetchRequest<'a> {
     pub source: &'a Source,
     /// Where the download lands, on the destination's volume.
     pub work_dir: &'a Path,
+    /// Directly, or through a browser's extension.
+    pub route: &'a DownloadRoute,
 }
 
 /// Downloads planned formats.
 pub trait Fetcher: Send + Sync {
     /// Whether this fetcher handles `source`.
     fn accepts(&self, source: &Source) -> bool;
+
+    /// Whether this fetcher can take `route`; as with [`Resolver::supports_route`], only a
+    /// fetcher built for the browser bridge takes a browser route.
+    fn supports_route(&self, route: &DownloadRoute) -> bool {
+        !route.is_browser()
+    }
 
     /// Downloads into the request's work folder and returns the finished file.
     ///
@@ -249,6 +270,8 @@ pub struct Choices {
     pub proxy: Option<ProxyMode>,
     /// Browser cookies source for yt-dlp; `None` disables cookie reading.
     pub browser: Option<BrowserChoice>,
+    /// When downloads go through a browser's extension; `None` keeps «Авто».
+    pub bridge: Option<BridgeMode>,
     /// Whether the daily background update check runs automatically; `None` keeps it on.
     pub auto_update: Option<bool>,
     /// Whether update notifications (sound, tray balloon, banner) are shown; `None` keeps them on.

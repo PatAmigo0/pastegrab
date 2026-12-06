@@ -7,6 +7,10 @@ const DLL_EXIT_CODES: [u32; 2] = [0xC000_0135, 0xC000_0139];
 
 /// Lowercase patterns; first match wins, so narrow patterns go above wider ones.
 const PATTERNS: &[(&str, FailureKind)] = &[
+    (
+        "pastegrab-bridge-unavailable",
+        FailureKind::BridgeUnavailable,
+    ),
     ("no space left on device", FailureKind::DiskFull),
     ("not enough space on the disk", FailureKind::DiskFull),
     ("[errno 28]", FailureKind::DiskFull),
@@ -119,6 +123,7 @@ const PATTERNS: &[(&str, FailureKind)] = &[
     ("http error 522", FailureKind::Network),
     ("http error 523", FailureKind::Network),
     ("http error 524", FailureKind::Network),
+    ("pastegrab-bridge-error", FailureKind::Network),
 ];
 
 pub(crate) fn classify(lines: &[String], code: Option<i32>, step: Step) -> FailureKind {
@@ -299,6 +304,30 @@ mod tests {
             "You might want to use a VPN or a proxy server (with --proxy) to workaround.",
         ];
         assert_eq!(kind(&lines, Step::Probe), FailureKind::GeoBlocked);
+    }
+
+    #[test]
+    fn the_bridge_says_when_no_browser_takes_the_request() {
+        let cases = [
+            (
+                "ERROR: [generic] clip: Unable to download webpage: pastegrab-bridge-unavailable: \
+                 no browser extension connected (caused by TransportError('pastegrab-bridge-\
+                 unavailable: no browser extension connected'))",
+                FailureKind::BridgeUnavailable,
+            ),
+            (
+                "ERROR: unable to download video data: pastegrab-bridge-error: Failed to fetch",
+                FailureKind::Network,
+            ),
+            (
+                "ERROR: [generic] clip: Unable to download webpage: pastegrab-bridge-error: \
+                 browser extension timed out",
+                FailureKind::Network,
+            ),
+        ];
+        for (line, expected) in cases {
+            assert_eq!(kind(&[line], Step::Fetch), expected, "{line}");
+        }
     }
 
     #[test]

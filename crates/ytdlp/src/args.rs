@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::time::Duration;
 
-use pastegrab_app::network::EffectiveNetwork;
+use pastegrab_app::network::{BridgeEndpoint, EffectiveNetwork};
 use pastegrab_domain::link::Link;
 use pastegrab_domain::plan::FetchPlan;
 use pastegrab_domain::profile::Container;
@@ -80,6 +80,17 @@ pub(crate) fn network(net: &EffectiveNetwork) -> Vec<OsString> {
     if let Some(browser) = &net.cookies_from_browser {
         args.pair("--cookies-from-browser", browser);
     }
+    args.0
+}
+
+/// The browser bridge: its plugin dir, read after `--no-plugin-dirs` cleared the defaults, and
+/// the bridge itself as the proxy, which refuses to proxy, so a client that bypasses the plugin
+/// fails instead of reaching a site directly. The native downloader keeps fragments in yt-dlp.
+pub(crate) fn bridge(endpoint: &BridgeEndpoint) -> Vec<OsString> {
+    let mut args = Args::default();
+    args.pair("--plugin-dirs", &endpoint.plugin_dir)
+        .pair("--proxy", &endpoint.url)
+        .pair("--downloader", "native");
     args.0
 }
 

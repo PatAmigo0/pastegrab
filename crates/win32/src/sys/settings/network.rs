@@ -1,13 +1,14 @@
-//! «Сеть и вход» tab of the Settings dialog: proxy routing and OS-detected browser cookies.
+//! «Сеть и вход» tab of the Settings dialog: proxy routing, OS-detected browser cookies and
+//! downloads through a browser's extension.
 
 use pastegrab_app::queue::Preferences;
-use pastegrab_domain::network::{BrowserChoice, ProxyMode, ProxyUrl};
+use pastegrab_domain::network::{BridgeMode, BrowserChoice, ProxyMode, ProxyUrl};
 use pastegrab_i18n::RU;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{HFONT, InvalidateRect};
-use windows::Win32::System::SystemServices::{SS_CENTERIMAGE, SS_NOPREFIX};
+use windows::Win32::System::SystemServices::{SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_NOPREFIX};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CBS_DROPDOWNLIST, ES_AUTOHSCROLL, WS_TABSTOP, WS_VSCROLL,
+    BS_PUSHBUTTON, CBS_DROPDOWNLIST, ES_AUTOHSCROLL, WS_TABSTOP, WS_VSCROLL,
 };
 use windows::core::w;
 
@@ -23,6 +24,10 @@ pub(super) const ID_PROXY_ADDR: i32 = 213;
 const ID_PROXY_HINT: i32 = 214;
 const ID_BROWSER: i32 = 215;
 const ID_BROWSER_NOTE: i32 = 216;
+const ID_BRIDGE_MODE: i32 = 217;
+const ID_BRIDGE_NOTE: i32 = 218;
+const ID_BRIDGE_STATUS: i32 = 219;
+pub(super) const ID_BRIDGE_FOLDER: i32 = 220;
 
 pub(super) struct NetworkPage {
     pub(super) page: HWND,
@@ -31,6 +36,10 @@ pub(super) struct NetworkPage {
     pub(super) proxy_hint: HWND,
     browser: HWND,
     pub(super) browser_note: HWND,
+    bridge_mode: HWND,
+    pub(super) bridge_note: HWND,
+    bridge_status: HWND,
+    bridge_folder: HWND,
 }
 
 impl NetworkPage {
@@ -172,6 +181,76 @@ impl NetworkPage {
             px(38),
         );
 
+        y += px(46);
+        let bridge_label = create_child(
+            page,
+            w!("STATIC"),
+            RU.settings.bridge_mode,
+            label_style,
+            false,
+            0,
+            pad,
+            y,
+            label_w,
+            row_h,
+        );
+        let bridge_mode = create_child(
+            page,
+            w!("COMBOBOX"),
+            "",
+            WS_TABSTOP.0 | CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0,
+            false,
+            ID_BRIDGE_MODE,
+            field_x,
+            y,
+            field_w,
+            row_h + px(100),
+        );
+        for item in RU.settings.bridge_modes {
+            combo_add(bridge_mode, item);
+        }
+        combo_select(bridge_mode, update::bridge_mode_index(initial.bridge));
+
+        y += row_h + px(6);
+        let bridge_note = create_child(
+            page,
+            w!("STATIC"),
+            RU.settings.bridge_note,
+            SS_NOPREFIX.0,
+            false,
+            ID_BRIDGE_NOTE,
+            pad,
+            y,
+            inner,
+            px(20),
+        );
+        y += px(24);
+        let bridge_status = create_child(
+            page,
+            w!("STATIC"),
+            "",
+            SS_NOPREFIX.0 | SS_ENDELLIPSIS.0,
+            false,
+            ID_BRIDGE_STATUS,
+            pad,
+            y,
+            inner,
+            px(20),
+        );
+        y += px(28);
+        let bridge_folder = create_child(
+            page,
+            w!("BUTTON"),
+            RU.settings.bridge_open_folder,
+            WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
+            false,
+            ID_BRIDGE_FOLDER,
+            pad,
+            y,
+            px(230),
+            px(30),
+        );
+
         for ctrl in [
             proxy_mode_label,
             proxy_mode,
@@ -181,6 +260,11 @@ impl NetworkPage {
             browser_label,
             browser,
             browser_note,
+            bridge_label,
+            bridge_mode,
+            bridge_note,
+            bridge_status,
+            bridge_folder,
         ] {
             set_font(ctrl, normal);
         }
@@ -192,7 +276,23 @@ impl NetworkPage {
             proxy_hint,
             browser,
             browser_note,
+            bridge_mode,
+            bridge_note,
+            bridge_status,
+            bridge_folder,
         }
+    }
+
+    /// Shows which browsers are connected now; the folder button works only with a bridge.
+    pub(super) fn refresh_bridge(&self, status: &str, has_folder: bool) {
+        if window_text(self.bridge_status) != status {
+            set_text(self.bridge_status, status);
+        }
+        enable(self.bridge_folder, has_folder);
+    }
+
+    pub(super) fn bridge_mode(&self) -> BridgeMode {
+        update::bridge_mode_at(combo_selected(self.bridge_mode))
     }
 
     /// Updates proxy address enabled state and status/error hint. Returns `true` when invalid.

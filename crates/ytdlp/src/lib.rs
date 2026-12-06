@@ -14,15 +14,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use pastegrab_app::network::{EffectiveNetwork, SharedNetwork};
+use pastegrab_app::network::{BridgeEndpoint, EffectiveNetwork, SharedNetwork};
 use pastegrab_app::ports::{
-    Exit, FetchRequest, Fetcher, Phase, ProcSpec, ProcessRunner, Progress, ProgressSink, Resolved,
-    Resolver, Source,
+    Exit, FetchRequest, Fetcher, Phase, ProbeRequest, ProcSpec, ProcessRunner, Progress,
+    ProgressSink, Resolved, Resolver, Source,
 };
 use pastegrab_app::{Cancel, Failure};
 use pastegrab_domain::job::{FailureKind, Step};
 use pastegrab_domain::link::{Link, LinkKind};
-use pastegrab_domain::network::redact_secrets;
+use pastegrab_domain::network::{DownloadRoute, redact_secrets};
 
 use progress::{Event, Tally};
 
@@ -70,6 +70,23 @@ impl Engine {
             .into_iter()
             .map(|name| (name.into(), dir.as_os_str().to_owned()))
             .collect()
+    }
+}
+
+/// How one run reaches the sites.
+enum Connection<'a> {
+    /// yt-dlp's own clients, through the configured proxy.
+    Direct(EffectiveNetwork),
+    /// A browser's extension, through the bridge.
+    Bridge {
+        endpoint: &'a BridgeEndpoint,
+        peer: Option<&'a str>,
+    },
+}
+
+impl Connection<'_> {
+    const fn is_direct(&self) -> bool {
+        matches!(self, Self::Direct(_))
     }
 }
 
@@ -130,6 +147,25 @@ impl YtDlp {
         }))
     }
 
+    /// How a step on `route` reaches the sites. A browser route fails at once when no browser
+    /// can take it, except a toolbar click's own browser, which the bridge waits for.
+    fn connection<'a>(&'a self, route: &'a DownloadRoute) -> Result<Connection<'a>, Failure> {
+        if !route.is_browser() {
+            return Ok(Connection::Direct(self.0.network.effective()));
+        }
+        let unavailable = |why: &str| Failure::new(FailureKind::BridgeUnavailable, why);
+        let endpoint = self
+            .0
+            .network
+            .bridge()
+            .ok_or_else(|| unavailable("this run has no browser bridge"))?;
+        let peer = route.peer_id();
+        if peer.is_none() && !self.0.network.has_connected_browser() {
+            return Err(unavailable("no browser extension connected"));
+        }
+        Ok(Connection::Bridge { endpoint, peer })
+    }
+
     /// The plan's one plain file through the direct fetcher; `None` lets yt-dlp fetch.
     fn fetch_direct(
         &self,
@@ -149,6 +185,7 @@ impl YtDlp {
             plan: request.plan,
             source: &source,
             work_dir: request.work_dir,
+            route: request.route,
         };
         match direct.fetch(attempt, progress, cancel) {
             Ok(file) => Some(Ok(file)),
@@ -160,18 +197,16 @@ impl YtDlp {
     fn run(
         &self,
         step_args: Vec<OsString>,
+        connection: &Connection<'_>,
         cwd: &Path,
         cancel: &Cancel,
         mut on_progress: impl FnMut(Event),
     ) -> Result<Run, Failure> {
-        let Inner {
-            engine,
-            fixed,
-            network,
-            ..
-        } = &*self.0;
-        let effective = network.effective();
-        let net_args = args::network(&effective);
+        let Inner { engine, fixed, .. } = &*self.0;
+        let net_args = match connection {
+            Connection::Direct(effective) => args::network(effective),
+            Connection::Bridge { endpoint, .. } => args::bridge(endpoint),
+        };
         let mut args = Vec::with_capacity(
             engine.program_args.len() + fixed.len() + net_args.len() + step_args.len(),
         );
@@ -183,7 +218,7 @@ impl YtDlp {
             program: engine.program.clone(),
             args,
             cwd: Some(cwd.to_owned()),
-            env: child_env(engine, &effective),
+            env: child_env(engine, connection),
             low_priority: false,
         };
         let mut lines = self.0.runner.spawn(&spec, cancel)?;
@@ -232,8 +267,27 @@ impl Run {
     }
 }
 
-fn child_env(engine: &Engine, net: &EffectiveNetwork) -> Vec<(OsString, OsString)> {
+fn child_env(engine: &Engine, connection: &Connection<'_>) -> Vec<(OsString, OsString)> {
     let mut env = engine.env();
+    let net = match connection {
+        Connection::Direct(net) => net,
+        Connection::Bridge { endpoint, peer } => {
+            env.push(("PASTEGRAB_BRIDGE_URL".into(), endpoint.url.clone().into()));
+            env.push((
+                "PASTEGRAB_BRIDGE_TOKEN".into(),
+                endpoint.token.clone().into(),
+            ));
+            if let Some(peer) = peer {
+                env.push(("PASTEGRAB_BRIDGE_PEER".into(), (*peer).into()));
+            }
+            // ffmpeg reads these: sent to the bridge, which refuses to proxy, it fails rather
+            // than reach a site directly.
+            for name in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"] {
+                env.push((name.into(), endpoint.url.clone().into()));
+            }
+            return env;
+        }
+    };
     if net.proxy.is_direct() {
         for name in [
             "HTTP_PROXY",
@@ -260,18 +314,20 @@ impl Resolver for YtDlp {
         !matches!(link.kind, LinkKind::Playlist | LinkKind::Channel)
     }
 
-    fn resolve(
-        &self,
-        link: &Link,
-        work_dir: &Path,
-        impersonate: bool,
-        cancel: &Cancel,
-    ) -> Result<Resolved, Failure> {
+    fn supports_route(&self, _: &DownloadRoute) -> bool {
+        true
+    }
+
+    fn resolve(&self, request: ProbeRequest<'_>, cancel: &Cancel) -> Result<Resolved, Failure> {
+        let work_dir = request.work_dir;
+        let connection = self.connection(request.route)?;
+        // A browser sends its own headers, so impersonation only means something directly.
+        let impersonate = request.impersonate && connection.is_direct();
         fs::create_dir_all(work_dir).map_err(|e| io_failure(&e, "creating the probe folder"))?;
         let summary = work_dir.join(args::SUMMARY);
         remove_stale(&summary)?;
-        let probe = args::probe(link, work_dir, impersonate);
-        self.run(probe, work_dir, cancel, |_| {})?
+        let probe = args::probe(request.link, work_dir, impersonate);
+        self.run(probe, &connection, work_dir, cancel, |_| {})?
             .check(Step::Probe, cancel)?;
         let text = fs::read(&summary).map_err(|e| io_failure(&e, "reading the summary"))?;
         let entries = text
@@ -299,6 +355,10 @@ impl Fetcher for YtDlp {
         matches!(source, Source::Engine { .. })
     }
 
+    fn supports_route(&self, _: &DownloadRoute) -> bool {
+        true
+    }
+
     fn fetch(
         &self,
         request: FetchRequest<'_>,
@@ -313,9 +373,12 @@ impl Fetcher for YtDlp {
             return Err(Failure::internal("not a yt-dlp source"));
         };
         let work = request.work_dir;
+        let connection = self.connection(request.route)?;
+        let impersonate = *impersonate && connection.is_direct();
         fs::create_dir_all(work).map_err(|e| io_failure(&e, "creating the work folder"))?;
-        if let Some(fetched) =
-            self.fetch_direct(&request, info_json, *impersonate, progress, cancel)
+        if connection.is_direct()
+            && let Some(fetched) =
+                self.fetch_direct(&request, info_json, impersonate, progress, cancel)
         {
             // With browser login the info JSON carries cookies in every format's headers.
             let _ = fs::remove_file(info_json);
@@ -325,8 +388,8 @@ impl Fetcher for YtDlp {
         remove_stale(&result)?;
         let expected = request.plan.expected_bytes;
         let mut tally = Tally::default();
-        let fetch = args::fetch(request.plan, info_json, work, *impersonate);
-        self.run(fetch, work, cancel, |event| match event {
+        let fetch = args::fetch(request.plan, info_json, work, impersonate);
+        self.run(fetch, &connection, work, cancel, |event| match event {
             Event::Download(sample) => {
                 progress.report(Phase::Download, tally.add(sample, expected));
             }

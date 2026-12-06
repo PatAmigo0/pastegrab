@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use pastegrab_app::ports::{Choices, SettingsStore};
-use pastegrab_domain::network::{BrowserChoice, ProxyMode, ProxyUrl};
+use pastegrab_domain::network::{BridgeMode, BrowserChoice, ProxyMode, ProxyUrl};
 use pastegrab_domain::profile::{HeightCap, ProfileKind};
 use serde::{Deserialize, Serialize};
 
@@ -49,6 +49,8 @@ struct Saved {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     browser: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    bridge_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_update: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     update_notifications: Option<bool>,
@@ -74,6 +76,7 @@ impl SettingsStore for JsonSettings {
             downloads: saved.downloads.filter(|n| (1..=4).contains(n)),
             proxy: parse_proxy(saved.proxy_mode.as_deref(), saved.proxy_url.as_deref()),
             browser: saved.browser.as_deref().and_then(BrowserChoice::parse),
+            bridge: saved.bridge_mode.as_deref().and_then(BridgeMode::parse),
             auto_update: saved.auto_update,
             update_notifications: saved.update_notifications,
             telemetry: saved.telemetry,
@@ -94,6 +97,7 @@ impl SettingsStore for JsonSettings {
             proxy_mode,
             proxy_url,
             browser: choices.browser.as_ref().map(|b| b.as_str().to_owned()),
+            bridge_mode: choices.bridge.map(|mode| mode.as_str().to_owned()),
             auto_update: choices.auto_update,
             update_notifications: choices.update_notifications,
             telemetry: choices.telemetry,
@@ -184,6 +188,7 @@ mod tests {
     use std::fs;
 
     use pastegrab_app::ports::SettingsStore;
+    use pastegrab_domain::network::BridgeMode;
     use pastegrab_domain::profile::{HeightCap, ProfileKind};
     use pastegrab_testkit::{TempDir, contract};
 
@@ -227,5 +232,18 @@ mod tests {
         assert_eq!(marked.downloads, Some(3));
         assert_eq!(marked.clipboard, Some(false));
         assert_eq!(marked.close_to_tray, Some(true));
+        assert_eq!(marked.bridge, None, "a file from before the bridge");
+    }
+
+    #[test]
+    fn the_bridge_mode_reads_back_and_an_unknown_one_is_dropped() {
+        let dir = TempDir::new("store-bridge").expect("a temp folder");
+        let path = dir.path().join("settings.json");
+        fs::write(&path, r#"{"bridge_mode": "off"}"#).expect("a write");
+        let off = JsonSettings::new(path.clone()).load().expect("choices");
+        assert_eq!(off.bridge, Some(BridgeMode::Off));
+        fs::write(&path, r#"{"bridge_mode": "sometimes"}"#).expect("a write");
+        let unknown = JsonSettings::new(path).load().expect("choices");
+        assert_eq!(unknown.bridge, None);
     }
 }

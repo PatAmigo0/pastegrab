@@ -6,6 +6,7 @@ mod updates;
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
@@ -33,13 +34,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DC_HASDEFID, DM_GETDEFID, DefWindowProcW,
     DestroyWindow, DispatchMessageW, EN_CHANGE, GWLP_USERDATA, GetClientRect, GetMessageW,
     GetParent, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU,
-    HWND_TOP, IDC_ARROW, IDCANCEL, IsDialogMessageW, LoadCursorW, MSG, PostMessageW,
+    HWND_TOP, IDC_ARROW, IDCANCEL, IsDialogMessageW, KillTimer, LoadCursorW, MSG, PostMessageW,
     RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC,
-    WM_DESTROY, WM_ERASEBKGND, WM_NCCREATE, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WNDCLASSEXW,
-    WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT,
-    WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_NCCREATE, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT,
+    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE,
+    WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -57,6 +58,9 @@ pub(super) const MUTED_GRAY: COLORREF = COLORREF(0x0060_6060);
 
 const ID_TABS: i32 = 200;
 const ID_SAVE: i32 = 211;
+/// Re-reads the connected browsers while the dialog is open.
+const BRIDGE_TIMER: usize = 2;
+const BRIDGE_REFRESH_MS: u32 = 2000;
 
 static REGISTER: Once = Once::new();
 
@@ -132,6 +136,8 @@ pub(super) fn open(
         has_browsers: !detected_browsers.is_empty(),
         browser_choices,
         browser_selected,
+        network: network.clone(),
+        extension_dir: network.extension_dir().map(PathBuf::from),
         proxy_error: Cell::new(false),
         version_outdated: Cell::new(false),
         high_contrast: rows::high_contrast(),
@@ -209,6 +215,8 @@ struct DialogState {
     has_browsers: bool,
     browser_choices: Vec<(String, BrowserChoice)>,
     browser_selected: usize,
+    network: SharedNetwork,
+    extension_dir: Option<PathBuf>,
     proxy_error: Cell<bool>,
     version_outdated: Cell<bool>,
     high_contrast: bool,
@@ -232,8 +240,11 @@ impl DialogState {
                 return Some(LRESULT(packed.cast_signed()));
             }
             WM_UPDATE_DONE => self.finish_check(),
+            WM_TIMER if wparam.0 == BRIDGE_TIMER => self.refresh_bridge(),
             WM_CLOSE => self.close(hwnd, Outcome::Cancelled),
             WM_DESTROY => {
+                // SAFETY: `hwnd` owns the timer; a missing timer only returns an error.
+                let _ = unsafe { KillTimer(Some(hwnd), BRIDGE_TIMER) };
                 self.alive.store(false, Ordering::Release);
                 self.done.set(true);
             }
@@ -373,8 +384,19 @@ impl DialogState {
             cancel,
         });
         self.refresh_network_hint();
+        self.refresh_bridge();
+        // SAFETY: `hwnd` owns the timer, which ends with the window at the latest.
+        unsafe { SetTimer(Some(hwnd), BRIDGE_TIMER, BRIDGE_REFRESH_MS, None) };
         self.apply_update_info(&self.updater.status());
         self.select_tab(self.initial_tab);
+    }
+
+    fn refresh_bridge(&self) {
+        if let Some(c) = self.controls.get() {
+            let status = update::bridge_status(&self.network.connected_browsers(), &RU.settings);
+            c.network
+                .refresh_bridge(&status, self.extension_dir.is_some());
+        }
     }
 
     fn select_tab(&self, tab: Tab) {
@@ -444,7 +466,7 @@ impl DialogState {
                     MUTED_GRAY
                 };
                 SetTextColor(hdc, fg);
-            } else if control == c.network.browser_note {
+            } else if control == c.network.browser_note || control == c.network.bridge_note {
                 SetTextColor(hdc, MUTED_GRAY);
             } else if control == c.updates.version && self.version_outdated.get() {
                 SetTextColor(hdc, OUTDATED_AMBER);
@@ -465,6 +487,11 @@ impl DialogState {
             (id, BN_CLICKED) if id == IDCANCEL.0 => self.close(hwnd, Outcome::Cancelled),
             (network::ID_PROXY_MODE, CBN_SELCHANGE) | (network::ID_PROXY_ADDR, EN_CHANGE) => {
                 self.refresh_network_hint();
+            }
+            (network::ID_BRIDGE_FOLDER, BN_CLICKED) => {
+                if let Some(dir) = &self.extension_dir {
+                    shell::open(dir);
+                }
             }
             (updates::ID_CHECK, BN_CLICKED) => {
                 self.start_check(hwnd);
@@ -512,6 +539,7 @@ impl DialogState {
             downloads,
             proxy,
             browser,
+            bridge: c.network.bridge_mode(),
             updates,
             telemetry,
         })
@@ -703,7 +731,7 @@ fn window_frame(
         left: 0,
         top: 0,
         right: scale(484, dpi),
-        bottom: scale(356, dpi),
+        bottom: scale(452, dpi),
     };
     // SAFETY: `rect` is writable and outlives the call.
     let _ = unsafe { AdjustWindowRectEx(&raw mut rect, style, false, ex_style) };

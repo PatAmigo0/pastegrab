@@ -17,8 +17,12 @@ pub struct WinView {
     updates: Mutex<Vec<ViewUpdate>>,
     progress: Mutex<Vec<(JobId, Phase, Progress)>>,
     staged_update: Mutex<Option<String>>,
+    links: Mutex<Vec<ToolbarLink>>,
     posted: AtomicBool,
 }
+
+/// A page a browser's toolbar button sent, with the extension session that sent it.
+pub(super) type ToolbarLink = (String, Option<String>);
 
 pub(super) type Drained = (
     Vec<ViewUpdate>,
@@ -31,6 +35,17 @@ impl WinView {
     pub fn notify_update_ready(&self, version: String) {
         *lock(&self.staged_update) = Some(version);
         self.wake();
+    }
+
+    /// Hands a page from a browser's toolbar button to the window, which downloads it through
+    /// that browser.
+    pub fn enqueue_from_bridge(&self, url: String, peer_id: Option<String>) {
+        lock(&self.links).push((url, peer_id));
+        self.wake();
+    }
+
+    pub(super) fn take_links(&self) -> Vec<ToolbarLink> {
+        std::mem::take(&mut *lock(&self.links))
     }
 
     pub(super) fn attach(&self, window: HWND) {

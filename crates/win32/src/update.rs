@@ -2,7 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use pastegrab_domain::network::{BrowserChoice, DetectedBrowser, ProxyMode};
+use pastegrab_domain::network::{
+    BridgeMode, BrowserChoice, ConnectedBrowser, DetectedBrowser, ProxyMode,
+};
 use pastegrab_domain::profile::HeightCap;
 use pastegrab_i18n::SettingsDialog;
 
@@ -14,6 +16,9 @@ pub const HEIGHT_CAPS: [HeightCap; 5] = [
     HeightCap::AtMost(1080),
     HeightCap::Unlimited,
 ];
+
+/// Browser bridge choices in the Settings dropdown, in display order.
+pub const BRIDGE_MODES: [BridgeMode; 3] = [BridgeMode::Auto, BridgeMode::Always, BridgeMode::Off];
 
 /// What the updater knows about the current install.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +111,37 @@ pub const fn proxy_mode_index(mode: &ProxyMode) -> usize {
         ProxyMode::System => 0,
         ProxyMode::Direct => 1,
         ProxyMode::Manual(_) => 2,
+    }
+}
+
+/// Index in [`BRIDGE_MODES`] matching `mode`.
+#[must_use]
+pub fn bridge_mode_index(mode: BridgeMode) -> usize {
+    BRIDGE_MODES
+        .iter()
+        .position(|&item| item == mode)
+        .unwrap_or(0)
+}
+
+/// Bridge mode at `index` in [`BRIDGE_MODES`], defaulting to `Auto`.
+#[must_use]
+pub fn bridge_mode_at(index: usize) -> BridgeMode {
+    BRIDGE_MODES.get(index).copied().unwrap_or_default()
+}
+
+/// Which browsers' extensions are connected now, each name once, or that none is.
+#[must_use]
+pub fn bridge_status(connected: &[ConnectedBrowser], s: &SettingsDialog) -> String {
+    let mut names: Vec<&str> = Vec::with_capacity(connected.len());
+    for browser in connected {
+        if !names.contains(&browser.browser_name.as_str()) {
+            names.push(&browser.browser_name);
+        }
+    }
+    if names.is_empty() {
+        s.bridge_disconnected.to_owned()
+    } else {
+        (s.bridge_connected)(&names.join(", "))
     }
 }
 
@@ -213,14 +249,49 @@ pub const fn can_restart(info: &UpdateInfo) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use pastegrab_domain::network::{BridgeMode, ConnectedBrowser};
     use pastegrab_domain::profile::HeightCap;
     use pastegrab_i18n::RU;
 
     use super::{
-        HEIGHT_CAPS, UnavailableUpdater, UpdateControl, UpdateInfo, UpdateState, can_check,
-        can_restart, checked_line, downloaded_line, format_date_time, height_cap_at,
-        height_cap_index, status_text, version_line,
+        BRIDGE_MODES, HEIGHT_CAPS, UnavailableUpdater, UpdateControl, UpdateInfo, UpdateState,
+        bridge_mode_at, bridge_mode_index, bridge_status, can_check, can_restart, checked_line,
+        downloaded_line, format_date_time, height_cap_at, height_cap_index, status_text,
+        version_line,
     };
+
+    #[test]
+    fn bridge_modes_round_trip_and_follow_the_dropdown_text() {
+        assert_eq!(BRIDGE_MODES.len(), RU.settings.bridge_modes.len());
+        for (index, mode) in BRIDGE_MODES.into_iter().enumerate() {
+            assert_eq!(bridge_mode_index(mode), index);
+            assert_eq!(bridge_mode_at(index), mode);
+        }
+        assert_eq!(bridge_mode_at(9), BridgeMode::Auto);
+    }
+
+    #[test]
+    fn the_bridge_status_names_each_connected_browser_once() {
+        let peer = |id: &str, name: &str| ConnectedBrowser {
+            peer_id: id.into(),
+            browser_id: name.to_lowercase(),
+            browser_name: name.into(),
+            version: "0.5.0".into(),
+        };
+        assert_eq!(
+            bridge_status(&[], &RU.settings),
+            "Браузер с расширением pastegrab не открыт"
+        );
+        let two_windows_and_edge = [
+            peer("a", "Google Chrome"),
+            peer("b", "Google Chrome"),
+            peer("c", "Microsoft Edge"),
+        ];
+        assert_eq!(
+            bridge_status(&two_windows_and_edge, &RU.settings),
+            "На связи: Google Chrome, Microsoft Edge"
+        );
+    }
 
     #[test]
     fn height_cap_round_trips_for_every_choice() {

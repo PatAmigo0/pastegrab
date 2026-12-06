@@ -12,6 +12,7 @@ use pastegrab_app::runtime::Handle;
 use pastegrab_app::tutorial::{self as guide, Target};
 use pastegrab_domain::job::{FailureKind, JobId, JobState};
 use pastegrab_domain::link::analyze;
+use pastegrab_domain::network::DownloadRoute;
 use pastegrab_domain::plan::format_timecode;
 use pastegrab_domain::profile::ProfileKind;
 use pastegrab_i18n::RU;
@@ -900,6 +901,7 @@ impl Ui {
             return;
         };
         let recent = (self.recent_log)(80);
+        let browser_ready = self.network.has_connected_browser();
         match failure::open(
             hwnd,
             self.dpi.get(),
@@ -909,10 +911,14 @@ impl Ui {
             &row,
             kind,
             &recent,
+            browser_ready,
         ) {
             failure::Outcome::Close => {}
             failure::Outcome::Retry => {
                 let _ = self.core.send(Input::Retry(id));
+            }
+            failure::Outcome::RetryViaBrowser => {
+                let _ = self.core.send(Input::RetryViaBrowser(id));
             }
             failure::Outcome::OpenSettings => {
                 let tab = if kind == FailureKind::EngineOutdated {
@@ -1643,12 +1649,17 @@ impl Ui {
     }
 
     fn submit(&self, text: String) {
+        self.submit_routed(text, DownloadRoute::Direct);
+    }
+
+    fn submit_routed(&self, text: String, route: DownloadRoute) {
         self.notice.set("");
         let paste = Paste {
             text,
             profile: None,
             section: None,
             hold: true,
+            route,
         };
         let _ = self.core.send(Input::Paste(paste));
         let link = self.controls().link;
@@ -1662,6 +1673,10 @@ impl Ui {
     )]
     fn drain(&self, hwnd: HWND) {
         let (updates, progress, staged_update) = self.view.drain();
+        for (url, peer) in self.view.take_links() {
+            self.tray.unpark(hwnd);
+            self.submit_routed(url, DownloadRoute::Browser(peer));
+        }
         let mut banner_changed = false;
         if let Some(version) = staged_update {
             *self.available_update.borrow_mut() = Some(version.clone());

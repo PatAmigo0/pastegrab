@@ -17,7 +17,7 @@ use std::time::Duration;
 use pastegrab_app::Cancel;
 use pastegrab_app::ports::{Choices, Files, Lines, ProcSpec, ProcessRunner, SettingsStore};
 use pastegrab_domain::job::FailureKind;
-use pastegrab_domain::network::{BrowserChoice, ProxyMode, ProxyUrl};
+use pastegrab_domain::network::{BridgeMode, BrowserChoice, ProxyMode, ProxyUrl};
 use pastegrab_domain::profile::{HeightCap, ProfileKind};
 
 /// `place` moves without ever replacing, and `remove_tree` takes a folder and everything in it.
@@ -68,6 +68,7 @@ pub fn settings(store: &dyn SettingsStore) {
             ProxyUrl::parse("http://127.0.0.1:8080").expect("proxy"),
         )),
         browser: Some(BrowserChoice::Auto),
+        bridge: Some(BridgeMode::Always),
         auto_update: Some(false),
         update_notifications: Some(false),
         telemetry: Some(false),
@@ -85,6 +86,7 @@ pub fn settings(store: &dyn SettingsStore) {
         downloads: None,
         proxy: Some(ProxyMode::Direct),
         browser: None,
+        bridge: None,
         auto_update: None,
         update_notifications: None,
         telemetry: None,

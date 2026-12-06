@@ -24,8 +24,13 @@ use pastegrab_update::Version;
 use pastegrab_win32::{Startup, UpdateControl, WinView};
 use pastegrab_ytdlp::{Engine, YtDlp};
 
+use crate::bridge::Bridge;
+
 pub fn run() -> ExitCode {
     let _ = pastegrab_os::harden_dll_search();
+    if crate::bridge::started_by_browser() {
+        return crate::bridge::host();
+    }
     pastegrab_win32::enable_dpi();
     if env::args_os()
         .nth(1)
@@ -60,16 +65,27 @@ fn start() -> Result<(), String> {
     let choices = settings.load().unwrap_or_default();
     let proxy = choices.proxy.clone().unwrap_or_default();
     let browser = choices.browser.clone().unwrap_or_default();
+    let bridge_mode = choices.bridge.unwrap_or_default();
+    let bridge = Bridge::start(&data, &log);
     let network = SharedNetwork::new(
         NetworkConfig {
             proxy: proxy.clone(),
             browser: browser.clone(),
+            bridge: bridge_mode,
         },
         Arc::new(pastegrab_os::system_proxy),
         Arc::new(pastegrab_os::detected_browsers),
     );
+    let network = match &bridge {
+        Some(running) => running.attach(network),
+        None => network,
+    };
+    let bridge_port = bridge
+        .as_ref()
+        .map_or_else(|| "off".to_owned(), |running| running.port().to_string());
     log.write(&format!(
-        "start pastegrab {version}, proxy={proxy:?}, system_proxy={:?}, detected_browsers={}",
+        "start pastegrab {version}, proxy={proxy:?}, system_proxy={:?}, detected_browsers={}, \
+         bridge={bridge_mode:?}, port {bridge_port}",
         network.system_proxy(),
         network.detected_browsers().len(),
     ));
@@ -94,6 +110,9 @@ fn start() -> Result<(), String> {
         log: log.clone(),
     });
     let (core, runtime_thread) = runtime::start(queue, Arc::new(ports), logged_view, false);
+    if let Some(running) = &bridge {
+        running.connect(&core, &view, &network);
+    }
     if record_initial_version {
         let _ = core.send(Input::VersionSeen(version.clone()));
     }
@@ -146,6 +165,8 @@ fn start() -> Result<(), String> {
         shutdown_hook,
     )?;
     stopper.stop();
+    // A relaunched pastegrab writes its own discovery file, which this drop must not remove.
+    drop(bridge);
     drop(instance);
     if restart {
         crate::update::relaunch()?;
@@ -221,6 +242,7 @@ fn build_queue(
         downloads_override: choices.downloads,
         proxy: preferences.proxy.clone(),
         browser: preferences.browser.clone(),
+        bridge: preferences.bridge,
         updates: preferences.updates,
         telemetry: preferences.telemetry,
         last_version: choices.last_version.clone(),
@@ -240,6 +262,7 @@ fn build_preferences(
         downloads: choices.downloads.map_or(tuned_downloads, |n| n.clamp(1, 4)),
         proxy,
         browser,
+        bridge: choices.bridge.unwrap_or_default(),
         updates: UpdatePrefs {
             auto_check: choices.auto_update.unwrap_or(true),
             notify: choices.update_notifications.unwrap_or(true),

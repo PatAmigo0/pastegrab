@@ -6,9 +6,10 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use pastegrab_app::Cancel;
-use pastegrab_app::ports::Resolver;
+use pastegrab_app::ports::{ProbeRequest, Resolver};
 use pastegrab_domain::link::{Intent, analyze};
 use pastegrab_domain::media::Format;
+use pastegrab_domain::network::DownloadRoute;
 use pastegrab_domain::plan::{Machine, plan_fetch};
 use pastegrab_domain::profile::ProfileKind;
 
@@ -29,7 +30,13 @@ pub(crate) fn run(
             continue;
         }
         let job = data.join("jobs").join(format!("plan-{n}"));
-        let answer = resolver.resolve(&link, &job, false, &Cancel::default());
+        let request = ProbeRequest {
+            link: &link,
+            work_dir: &job,
+            impersonate: false,
+            route: &DownloadRoute::Direct,
+        };
+        let answer = resolver.resolve(request, &Cancel::default());
         let _ = fs::remove_dir_all(&job);
         let info = match answer {
             Ok(found) => found.info,

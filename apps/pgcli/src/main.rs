@@ -22,7 +22,9 @@ use pastegrab_app::runtime;
 use pastegrab_app::steps::Ports;
 use pastegrab_cli::TermView;
 use pastegrab_domain::job::{JobState, Permits};
-use pastegrab_domain::network::{BrowserChoice, NetworkConfig, ProxyMode};
+use pastegrab_domain::network::{
+    BridgeMode, BrowserChoice, DownloadRoute, NetworkConfig, ProxyMode,
+};
 use pastegrab_domain::plan::Machine;
 use pastegrab_domain::profile::{HeightCap, ProfileKind};
 use pastegrab_ffmpeg::Ffmpeg;
@@ -164,6 +166,8 @@ fn run() -> Result<ExitCode, String> {
         downloads_override: None,
         proxy: ProxyMode::System,
         browser: BrowserChoice::None,
+        // The command line runs no browser bridge.
+        bridge: BridgeMode::Off,
         updates: UpdatePrefs::default(),
         telemetry: false,
         last_version: None,
@@ -175,6 +179,7 @@ fn run() -> Result<ExitCode, String> {
         profile: options.profile,
         section: None,
         hold: false,
+        route: DownloadRoute::Direct,
     };
     if !handle.send(Input::Paste(paste)) {
         return Err("the queue stopped before the paste".to_owned());

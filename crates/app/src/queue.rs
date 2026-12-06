@@ -7,7 +7,9 @@ use pastegrab_domain::job::{
     FailureKind, JobEvent, JobId, JobState, Permits, Step, Waiting, schedule,
 };
 use pastegrab_domain::link::{Intent, Link, analyze};
-use pastegrab_domain::network::{BrowserChoice, NetworkConfig, ProxyMode};
+use pastegrab_domain::network::{
+    BridgeMode, BrowserChoice, DownloadRoute, NetworkConfig, ProxyMode,
+};
 use pastegrab_domain::plan::{FetchPlan, Machine, Section, Trim, plan_fetch};
 use pastegrab_domain::profile::{HeightCap, ProfileKind};
 
@@ -50,6 +52,8 @@ pub struct Preferences {
     pub proxy: ProxyMode,
     /// Browser cookie source for yt-dlp.
     pub browser: BrowserChoice,
+    /// When downloads go through a browser's extension.
+    pub bridge: BridgeMode,
     /// Automatic update checks and update notifications.
     pub updates: UpdatePrefs,
     /// Send a one-time anonymized hardware snapshot (OS, CPU, GPU) per version.
@@ -83,6 +87,8 @@ pub struct Settings {
     pub proxy: ProxyMode,
     /// Browser cookie source for yt-dlp.
     pub browser: BrowserChoice,
+    /// When downloads go through a browser's extension.
+    pub bridge: BridgeMode,
     /// Automatic update checks and update notifications.
     pub updates: UpdatePrefs,
     /// Send a one-time anonymized hardware snapshot (OS, CPU, GPU) per version.
@@ -102,6 +108,8 @@ pub struct Paste {
     pub section: Option<Section>,
     /// Each job waits after its probe until `Input::Start`.
     pub hold: bool,
+    /// A browser route from that browser's toolbar button; otherwise direct.
+    pub route: DownloadRoute,
 }
 
 /// Everything that reaches the core.
@@ -117,6 +125,8 @@ pub enum Input {
     Resume(JobId),
     /// Start a stopped job over.
     Retry(JobId),
+    /// Start a stopped job over through a connected browser.
+    RetryViaBrowser(JobId),
     /// Let a held job download.
     Start(JobId),
     /// Another profile; a probed job gets a new plan from the same probe.
@@ -133,6 +143,8 @@ pub enum Input {
     VersionSeen(String),
     /// Preferences saved from the Settings dialog.
     Preferences(Preferences),
+    /// Whether any browser's extension is connected to the bridge.
+    BridgeStatus(bool),
     /// A worker finished a step.
     Done(JobId, Outcome),
     /// The program is closing; cancel active jobs and clean working folders.
@@ -219,6 +231,8 @@ pub struct ProbeTask {
     pub work_dir: PathBuf,
     /// Impersonate a browser, after a bot filter refused the plain client.
     pub impersonate: bool,
+    /// Directly, or through a browser's extension.
+    pub route: DownloadRoute,
 }
 
 /// What a fetch needs.
@@ -230,6 +244,8 @@ pub struct FetchTask {
     pub source: Source,
     /// A folder on the destination's volume.
     pub work_dir: PathBuf,
+    /// Directly, or through a browser's extension.
+    pub route: DownloadRoute,
 }
 
 /// What the convert step needs.
@@ -277,6 +293,10 @@ struct Job {
     retries: u8,
     impersonate: bool,
     held: bool,
+    /// The route the job runs on now; a fallback can move it to a browser.
+    route: DownloadRoute,
+    /// The route the paste asked for, which a plain retry goes back to.
+    pasted_route: DownloadRoute,
 }
 
 /// Every job and the rules that move them.
@@ -285,6 +305,7 @@ pub struct Queue {
     settings: Settings,
     jobs: Vec<Job>,
     next_id: u64,
+    bridge_connected: bool,
 }
 
 impl Job {
@@ -302,6 +323,7 @@ impl Queue {
             settings,
             jobs: Vec::new(),
             next_id: 1,
+            bridge_connected: false,
         }
     }
 
@@ -315,7 +337,11 @@ impl Queue {
             Input::Resume(id) => {
                 self.apply(id, JobEvent::Resume, &mut fx);
             }
-            Input::Retry(id) => self.retry_job(id, &mut fx),
+            Input::Retry(id) => self.retry_job(id, None, &mut fx),
+            Input::RetryViaBrowser(id) => {
+                self.retry_job(id, Some(DownloadRoute::Browser(None)), &mut fx);
+            }
+            Input::BridgeStatus(connected) => self.bridge_connected = connected,
             Input::Start(id) => {
                 if let Some(job) = self.job(id) {
                     job.held = false;
@@ -401,8 +427,9 @@ impl Queue {
                     if let Some(profile) = paste.profile {
                         job.profile = profile;
                     }
+                    job.pasted_route.clone_from(&paste.route);
                 }
-                self.retry_job(existing, fx);
+                self.retry_job(existing, None, fx);
                 continue;
             }
             let id = JobId(self.next_id);
@@ -431,20 +458,29 @@ impl Queue {
                 retries: 0,
                 impersonate: false,
                 held: paste.hold,
+                route: paste.route.clone(),
+                pasted_route: paste.route.clone(),
             });
         }
     }
 
-    fn retry_job(&mut self, id: JobId, fx: &mut Vec<Effect>) {
-        if let Some(job) = self.job(id) {
-            job.retries = 0;
-            job.impersonate = false;
-            job.cleaned = false;
-            job.section_mode = SectionMode::Remote;
-            job.resolved = None;
-            job.plan = None;
-            job.fetched = None;
+    /// Starts a stopped job over on `route`, or on the route its paste asked for.
+    fn retry_job(&mut self, id: JobId, route: Option<DownloadRoute>, fx: &mut Vec<Effect>) {
+        let Some(job) = self.job(id) else {
+            return;
+        };
+        // A running job keeps the input its step works from.
+        if job.state.next(JobEvent::Retry).is_none() {
+            return;
         }
+        job.retries = 0;
+        job.impersonate = false;
+        job.cleaned = false;
+        job.section_mode = SectionMode::Remote;
+        job.resolved = None;
+        job.plan = None;
+        job.fetched = None;
+        job.route = route.unwrap_or_else(|| job.pasted_route.clone());
         self.apply(id, JobEvent::Retry, fx);
     }
 
@@ -502,6 +538,7 @@ impl Queue {
     fn done(&mut self, id: JobId, outcome: Outcome, fx: &mut Vec<Effect>) {
         let machine = self.settings.machine;
         let height_cap = self.settings.height_cap;
+        let mode = self.settings.bridge;
         let Some(job) = self.job(id) else {
             return;
         };
@@ -512,9 +549,7 @@ impl Queue {
         match outcome {
             Outcome::Probed(Ok(resolved)) => {
                 let profile = job.profile;
-                let fetch_section = (job.section_mode == SectionMode::Remote)
-                    .then_some(job.section)
-                    .flatten();
+                let fetch_section = job.section.filter(|_| cuts_remotely(job, mode));
                 let planned = plan_fetch(
                     &resolved.info,
                     &profile.profile().with_cap(height_cap),
@@ -570,12 +605,13 @@ impl Queue {
 
     /// Fails the running step, or sends the job back to the probe when the policy retries.
     fn fail(&mut self, id: JobId, failure: Failure, fx: &mut Vec<Effect>) {
+        let mode = self.settings.bridge;
+        let connected = self.bridge_connected;
         let Some(job) = self.job(id) else {
             return;
         };
         let fetching_section = job.state == JobState::Fetching
-            && job.section.is_some()
-            && job.section_mode == SectionMode::Remote;
+            && job.plan.as_ref().is_some_and(|plan| plan.section.is_some());
         let retry = if fetching_section
             && matches!(
                 failure.kind,
@@ -592,6 +628,10 @@ impl Queue {
                 }
                 FailureKind::Expired | FailureKind::Network if job.retries < MAX_RETRIES => {
                     job.retries += 1;
+                    true
+                }
+                kind if falls_back_to_browser(kind, job, mode, connected) => {
+                    job.route = DownloadRoute::Browser(None);
                     true
                 }
                 _ => false,
@@ -618,6 +658,7 @@ impl Queue {
             proxy: (self.settings.proxy != ProxyMode::System).then(|| self.settings.proxy.clone()),
             browser: (self.settings.browser != BrowserChoice::None)
                 .then(|| self.settings.browser.clone()),
+            bridge: (self.settings.bridge != BridgeMode::Auto).then_some(self.settings.bridge),
             auto_update: (!self.settings.updates.auto_check).then_some(false),
             update_notifications: (!self.settings.updates.notify).then_some(false),
             telemetry: (!self.settings.telemetry).then_some(false),
@@ -629,8 +670,10 @@ impl Queue {
         let downloads = prefs.downloads.clamp(1, 4);
         let downloads_changed = usize::from(downloads) != self.settings.permits.fetches;
         let cap_changed = prefs.height_cap != self.settings.height_cap;
-        let net_changed =
-            prefs.proxy != self.settings.proxy || prefs.browser != self.settings.browser;
+        let bridge_changed = prefs.bridge != self.settings.bridge;
+        let net_changed = bridge_changed
+            || prefs.proxy != self.settings.proxy
+            || prefs.browser != self.settings.browser;
         let changed = downloads_changed
             || cap_changed
             || net_changed
@@ -646,6 +689,7 @@ impl Queue {
         self.settings.height_cap = prefs.height_cap;
         self.settings.proxy = prefs.proxy;
         self.settings.browser = prefs.browser;
+        self.settings.bridge = prefs.bridge;
         self.settings.updates = prefs.updates;
         self.settings.telemetry = prefs.telemetry;
         if downloads_changed {
@@ -656,9 +700,25 @@ impl Queue {
             fx.push(Effect::Network(NetworkConfig {
                 proxy: self.settings.proxy.clone(),
                 browser: self.settings.browser.clone(),
+                bridge: self.settings.bridge,
             }));
         }
         fx.push(self.choices());
+        if bridge_changed {
+            // A planned fragment is cut remotely only on a direct route.
+            let cut: Vec<JobId> = self
+                .jobs
+                .iter()
+                .filter(|j| {
+                    j.section.is_some()
+                        && matches!(j.state, JobState::Ready | JobState::Paused(Waiting::Ready))
+                })
+                .map(|j| j.id)
+                .collect();
+            for id in cut {
+                self.replan(id, fx);
+            }
+        }
         if cap_changed {
             let jobs: Vec<(JobId, ProfileKind)> = self
                 .jobs
@@ -719,6 +779,7 @@ impl Queue {
     fn replan(&mut self, id: JobId, fx: &mut Vec<Effect>) {
         let machine = self.settings.machine;
         let height_cap = self.settings.height_cap;
+        let mode = self.settings.bridge;
         let Some(job) = self.job(id) else {
             return;
         };
@@ -732,9 +793,7 @@ impl Queue {
         let profile = job.profile;
         let title = resolved.info.title.clone();
         let duration = resolved.info.duration;
-        let fetch_section = (job.section_mode == SectionMode::Remote)
-            .then_some(job.section)
-            .flatten();
+        let fetch_section = job.section.filter(|_| cuts_remotely(job, mode));
         let update = match plan_fetch(
             &resolved.info,
             &profile.profile().with_cap(height_cap),
@@ -786,7 +845,9 @@ impl Queue {
     fn task(&mut self, id: JobId, step: Step) -> Option<Task> {
         let data = self.settings.data.clone();
         let dest = self.settings.dest.clone();
+        let mode = self.settings.bridge;
         let job = self.jobs.iter_mut().find(|j| j.id == id)?;
+        let route = effective_route(mode, &job.route);
         let name = id.0.to_string();
         let probe_dir = data.join("jobs").join(&name);
         // One folder per job, with no shared parent left behind in the destination.
@@ -796,6 +857,7 @@ impl Queue {
                 link: job.link.clone(),
                 work_dir: probe_dir,
                 impersonate: job.impersonate,
+                route,
             }),
             Step::Fetch => {
                 let plan = job.plan.clone()?;
@@ -805,14 +867,17 @@ impl Queue {
                     plan,
                     source,
                     work_dir: fetch_dir,
+                    route,
                 })
             }
             Step::Convert => {
                 let resolved = job.resolved.as_ref()?;
                 let fetch_dir = job.fetch_dir.clone().unwrap_or(fetch_dir);
+                // A plan that didn't cut the fragment while fetching leaves the cut to ffmpeg.
+                let cut_while_fetching = job.plan.as_ref().is_some_and(|p| p.section.is_some());
                 let trim = job
                     .section
-                    .filter(|_| job.section_mode == SectionMode::LocalTrim)
+                    .filter(|_| !cut_while_fetching)
                     .map(|section| Trim {
                         start: section.start(),
                         length: section.length(),
@@ -831,4 +896,31 @@ impl Queue {
         };
         Some(task)
     }
+}
+
+/// The route a step takes: «Всегда» sends every step through a browser and «Выключено» none.
+fn effective_route(mode: BridgeMode, route: &DownloadRoute) -> DownloadRoute {
+    match mode {
+        BridgeMode::Auto => route.clone(),
+        BridgeMode::Always if route.is_browser() => route.clone(),
+        BridgeMode::Always => DownloadRoute::Browser(None),
+        BridgeMode::Off => DownloadRoute::Direct,
+    }
+}
+
+/// Whether yt-dlp cuts the fragment while fetching. Through a browser the whole stream comes in
+/// and ffmpeg cuts it locally, since ffmpeg on the network would bypass the browser.
+fn cuts_remotely(job: &Job, mode: BridgeMode) -> bool {
+    job.section_mode == SectionMode::Remote && !effective_route(mode, &job.route).is_browser()
+}
+
+/// «Авто» tries a connected browser once when the site blocks the country, wants an account or
+/// a human, or still refuses an impersonated client.
+fn falls_back_to_browser(kind: FailureKind, job: &Job, mode: BridgeMode, connected: bool) -> bool {
+    let blocked = match kind {
+        FailureKind::GeoBlocked | FailureKind::NeedsLogin | FailureKind::BotCheck => true,
+        FailureKind::BotWall => job.impersonate,
+        _ => false,
+    };
+    blocked && mode == BridgeMode::Auto && connected && !job.route.is_browser()
 }

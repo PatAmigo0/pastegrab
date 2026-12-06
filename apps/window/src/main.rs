@@ -4,6 +4,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod bridge;
+#[cfg(windows)]
 mod telemetry;
 #[cfg(windows)]
 mod uninstall;

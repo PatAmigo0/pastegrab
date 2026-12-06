@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use pastegrab_app::network::SharedNetwork;
 use pastegrab_app::ports::{
-    FetchRequest, Fetcher, Phase, Progress, ProgressSink, Resolved, Resolver, Source,
+    FetchRequest, Fetcher, Phase, ProbeRequest, Progress, ProgressSink, Resolved, Resolver, Source,
 };
 use pastegrab_app::{Cancel, Failure};
 use pastegrab_domain::job::FailureKind;
@@ -105,7 +105,8 @@ impl Resolver for Direct {
         link.kind == LinkKind::DirectMedia && !self.network.effective().proxy.is_socks()
     }
 
-    fn resolve(&self, link: &Link, _: &Path, _: bool, _: &Cancel) -> Result<Resolved, Failure> {
+    fn resolve(&self, request: ProbeRequest<'_>, _: &Cancel) -> Result<Resolved, Failure> {
+        let link = request.link;
         let url = link.url.as_str();
         let agent = self.agent()?;
         let mut response = agent

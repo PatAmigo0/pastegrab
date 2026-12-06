@@ -8,11 +8,12 @@ use std::sync::Mutex;
 
 use pastegrab_app::Cancel;
 use pastegrab_app::ports::{
-    FetchRequest, Fetcher, Phase, Progress, ProgressSink, Resolver, Source,
+    FetchRequest, Fetcher, Phase, ProbeRequest, Progress, ProgressSink, Resolved, Resolver, Source,
 };
 use pastegrab_domain::job::FailureKind;
 use pastegrab_domain::link::{Link, analyze};
 use pastegrab_domain::media::FormatId;
+use pastegrab_domain::network::DownloadRoute;
 use pastegrab_domain::plan::FetchPlan;
 use pastegrab_http::Direct;
 use pastegrab_testkit::TempDir;
@@ -27,6 +28,17 @@ fn mp4(len: usize) -> Vec<u8> {
 
 fn link(url: &str) -> Link {
     analyze(url).pop().expect("a link")
+}
+
+fn resolve(url: &str) -> Result<Resolved, pastegrab_app::Failure> {
+    let link = link(url);
+    let request = ProbeRequest {
+        link: &link,
+        work_dir: std::path::Path::new("/unused"),
+        impersonate: false,
+        route: &DownloadRoute::Direct,
+    };
+    Direct::default().resolve(request, &Cancel::default())
 }
 
 #[derive(Default)]
@@ -66,6 +78,7 @@ fn fetch_with(
         plan: &plan,
         source: &source,
         work_dir: work,
+        route: &DownloadRoute::Direct,
     };
     let result = direct.fetch(request, &last, &Cancel::default());
     (result, last)
@@ -75,14 +88,7 @@ fn fetch_with(
 fn a_direct_link_resolves_with_its_size_and_name() {
     let base = serve(mp4(300_000), 200, 1);
     let url = format!("{base}/media/%D0%B7%D0%B0%D0%B1%D0%B5%D0%B3.mp4");
-    let found = Direct::default()
-        .resolve(
-            &link(&url),
-            std::path::Path::new("/unused"),
-            false,
-            &Cancel::default(),
-        )
-        .expect("a resolve");
+    let found = resolve(&url).expect("a resolve");
     assert_eq!(found.info.title, "забег");
     assert_eq!(found.info.formats[0].size, Some(300_000));
     assert!(found.info.formats[0].video.is_some());
@@ -107,14 +113,7 @@ fn a_page_that_is_no_media_never_lands() {
     let page = b"<!DOCTYPE html><html><body>nothing here</body></html>".repeat(10);
     let base = serve(page, 200, 2);
     let url = format!("{base}/video.mp4");
-    let refused = Direct::default()
-        .resolve(
-            &link(&url),
-            std::path::Path::new("/unused"),
-            false,
-            &Cancel::default(),
-        )
-        .expect_err("not media");
+    let refused = resolve(&url).expect_err("not media");
     assert_eq!(refused.kind, FailureKind::Unsupported);
     let dir = TempDir::new("http-page").expect("a temp folder");
     let (file, _) = fetch(&url, dir.path());
@@ -128,14 +127,7 @@ fn a_page_that_is_no_media_never_lands() {
 #[test]
 fn a_missing_file_is_unavailable() {
     let base = serve(Vec::new(), 404, 1);
-    let failure = Direct::default()
-        .resolve(
-            &link(&format!("{base}/gone.mp4")),
-            std::path::Path::new("/unused"),
-            false,
-            &Cancel::default(),
-        )
-        .expect_err("a 404");
+    let failure = resolve(&format!("{base}/gone.mp4")).expect_err("a 404");
     assert_eq!(failure.kind, FailureKind::Unavailable);
 }
 
@@ -190,4 +182,15 @@ fn a_multi_chunk_split_steals_chunks_and_reassembles_every_byte_exact() {
         (last.done, last.total),
         (body.len() as u64, Some(body.len() as u64))
     );
+}
+
+#[test]
+fn a_browser_route_never_reaches_the_direct_client() {
+    let route = DownloadRoute::Browser(None);
+    assert!(!Resolver::supports_route(&Direct::default(), &route));
+    assert!(!Fetcher::supports_route(&Direct::default(), &route));
+    assert!(Resolver::supports_route(
+        &Direct::default(),
+        &DownloadRoute::Direct
+    ));
 }

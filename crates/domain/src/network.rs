@@ -379,6 +379,8 @@ pub struct NetworkConfig {
     pub proxy: ProxyMode,
     /// Optional browser cookie source for yt-dlp.
     pub browser: BrowserChoice,
+    /// Browser extension bridge routing policy.
+    pub bridge: BridgeMode,
 }
 
 /// Parses a Windows `Internet Settings\ProxyServer` registry string into a [`ProxyUrl`].

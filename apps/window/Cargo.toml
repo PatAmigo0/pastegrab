@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [target.'cfg(windows)'.dependencies]
 pastegrab-app = { path = "../../crates/app" }
+pastegrab-bridge = { path = "../../crates/bridge" }
 pastegrab-deploy = { path = "../../crates/deploy" }
 pastegrab-domain = { path = "../../crates/domain" }
 pastegrab-ffmpeg = { path = "../../crates/ffmpeg" }

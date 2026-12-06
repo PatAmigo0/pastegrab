@@ -179,11 +179,27 @@ pub(crate) const fn failure_suggests_settings(kind: FailureKind) -> bool {
         kind,
         FailureKind::GeoBlocked
             | FailureKind::ProxyError
+            | FailureKind::BridgeUnavailable
             | FailureKind::Network
             | FailureKind::BotWall
             | FailureKind::BotCheck
             | FailureKind::NeedsLogin
             | FailureKind::EngineOutdated
+    )
+}
+
+/// Whether a browser's VPN or login can get past `kind`, which makes «Скачать через браузер»
+/// worth offering while a browser is connected.
+pub(crate) const fn failure_offers_browser(kind: FailureKind) -> bool {
+    matches!(
+        kind,
+        FailureKind::GeoBlocked
+            | FailureKind::NeedsLogin
+            | FailureKind::BotWall
+            | FailureKind::BotCheck
+            | FailureKind::Network
+            | FailureKind::ProxyError
+            | FailureKind::BridgeUnavailable
     )
 }
 
@@ -217,6 +233,7 @@ const fn pick_failure(kind: FailureKind, table: &Failures) -> &'static str {
         FailureKind::GeoBlocked => table.geo_blocked,
         FailureKind::DrmProtected => table.drm_protected,
         FailureKind::ProxyError => table.proxy_error,
+        FailureKind::BridgeUnavailable => table.bridge_unavailable,
         FailureKind::NotStarted => table.not_started,
         FailureKind::Unsupported => table.unsupported,
         FailureKind::Expired => table.expired,
@@ -327,8 +344,8 @@ mod tests {
     use pastegrab_i18n::RU;
 
     use super::{
-        card_detail, card_title, failure_report, notice, parse_fragment, row_subtitle, row_title,
-        state, state_subline, tutorial_prompt,
+        card_detail, card_title, failure_offers_browser, failure_report, notice, parse_fragment,
+        row_subtitle, row_title, state, state_subline, tutorial_prompt,
     };
 
     fn row(state: JobState) -> Row {
@@ -378,6 +395,32 @@ mod tests {
             state_subline(&geo, &RU).as_deref(),
             Some("Включите VPN или прокси и повторите")
         );
+        let lost = row(JobState::Failed(FailureKind::BridgeUnavailable));
+        assert_eq!(state(&lost, &RU), "Нет связи с браузером");
+        assert_eq!(
+            state_subline(&lost, &RU).as_deref(),
+            Some("Откройте браузер с расширением")
+        );
+    }
+
+    #[test]
+    fn a_browser_is_offered_where_its_vpn_or_login_can_help() {
+        for kind in [
+            FailureKind::GeoBlocked,
+            FailureKind::NeedsLogin,
+            FailureKind::BotCheck,
+            FailureKind::BridgeUnavailable,
+        ] {
+            assert!(failure_offers_browser(kind), "{kind:?}");
+        }
+        for kind in [
+            FailureKind::DrmProtected,
+            FailureKind::DiskFull,
+            FailureKind::NoFormat,
+            FailureKind::Unsupported,
+        ] {
+            assert!(!failure_offers_browser(kind), "{kind:?}");
+        }
     }
 
     #[test]

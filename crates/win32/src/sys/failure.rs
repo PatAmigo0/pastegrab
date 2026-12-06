@@ -40,6 +40,7 @@ const ID_COPY: i32 = 301;
 const ID_SETTINGS: i32 = 302;
 const ID_RETRY: i32 = 303;
 const ID_COPIED: i32 = 304;
+const ID_VIA_BROWSER: i32 = 305;
 
 static REGISTER: Once = Once::new();
 
@@ -48,10 +49,12 @@ static REGISTER: Once = Once::new();
 pub(super) enum Outcome {
     Close,
     Retry,
+    RetryViaBrowser,
     OpenSettings,
 }
 
-/// Opens the modal failure explanation dialog for `row`.
+/// Opens the modal failure explanation dialog for `row`. With `browser_ready`, a failure a
+/// browser can get past offers «Скачать через браузер».
 #[expect(clippy::too_many_arguments, reason = "modal dialog dependencies")]
 pub(super) fn open(
     owner: HWND,
@@ -62,6 +65,7 @@ pub(super) fn open(
     row: &Row,
     kind: FailureKind,
     recent_log: &str,
+    browser_ready: bool,
 ) -> Outcome {
     let Some(instance) = module_instance() else {
         return Outcome::Close;
@@ -85,6 +89,7 @@ pub(super) fn open(
         normal,
         bold,
         kind,
+        offer_browser: browser_ready && text::failure_offers_browser(kind),
         countries,
         report,
         copied_label: OnceCell::new(),
@@ -231,6 +236,7 @@ struct DialogState {
     normal: HFONT,
     bold: HFONT,
     kind: FailureKind,
+    offer_browser: bool,
     countries: Option<String>,
     report: String,
     copied_label: OnceCell<HWND>,
@@ -241,6 +247,26 @@ struct DialogState {
 impl DialogState {
     fn can_retry(&self) -> bool {
         !matches!(self.kind, FailureKind::DrmProtected)
+    }
+
+    /// The button Enter presses: the browser when it is offered, else a retry, else close.
+    fn default_id(&self) -> i32 {
+        if self.offer_browser {
+            ID_VIA_BROWSER
+        } else if self.can_retry() {
+            ID_RETRY
+        } else {
+            IDCANCEL.0
+        }
+    }
+
+    fn style_for(&self, id: i32) -> u32 {
+        let style = if self.default_id() == id {
+            BS_DEFPUSHBUTTON
+        } else {
+            BS_PUSHBUTTON
+        };
+        WS_TABSTOP.0 | style.cast_unsigned()
     }
 
     #[expect(clippy::too_many_lines, reason = "flat Win32 dialog control creation")]
@@ -273,6 +299,19 @@ impl DialogState {
             self.normal,
         );
         y += advice_h + px(4);
+
+        if self.offer_browser {
+            let _ = add_control(
+                hwnd,
+                w!("BUTTON"),
+                RU.failure_dialog.via_browser,
+                self.style_for(ID_VIA_BROWSER),
+                [px(16), y, px(220), px(32)],
+                ID_VIA_BROWSER,
+                self.normal,
+            );
+            y += px(40);
+        }
 
         if let Some(countries) = &self.countries {
             let _ = add_control(
@@ -340,16 +379,11 @@ impl DialogState {
         let mut right = px(524);
         let close_w = px(90);
         right -= close_w;
-        let close_style = if self.can_retry() {
-            BS_PUSHBUTTON as u32
-        } else {
-            BS_DEFPUSHBUTTON as u32
-        };
         let _ = add_control(
             hwnd,
             w!("BUTTON"),
             RU.failure_dialog.close,
-            tab | close_style,
+            self.style_for(IDCANCEL.0),
             [right, btn_y, close_w, btn_h],
             IDCANCEL.0,
             self.normal,
@@ -362,7 +396,7 @@ impl DialogState {
                 hwnd,
                 w!("BUTTON"),
                 RU.failure_dialog.retry,
-                tab | BS_DEFPUSHBUTTON as u32,
+                self.style_for(ID_RETRY),
                 [right, btn_y, retry_w, btn_h],
                 ID_RETRY,
                 self.normal,
@@ -389,11 +423,7 @@ impl DialogState {
             WM_CREATE => self.create(hwnd),
             WM_CLOSE => self.done.set(true),
             DM_GETDEFID => {
-                let id = if self.can_retry() {
-                    ID_RETRY
-                } else {
-                    IDCANCEL.0
-                };
+                let id = self.default_id();
                 let packed = usize::try_from(id).unwrap_or(0) | (DC_HASDEFID as usize) << 16;
                 return Some(LRESULT(packed.cast_signed()));
             }
@@ -413,6 +443,10 @@ impl DialogState {
                         }
                         ID_RETRY => {
                             self.outcome.set(Outcome::Retry);
+                            self.done.set(true);
+                        }
+                        ID_VIA_BROWSER => {
+                            self.outcome.set(Outcome::RetryViaBrowser);
                             self.done.set(true);
                         }
                         ID_SETTINGS => {

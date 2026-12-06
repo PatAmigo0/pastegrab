@@ -54,6 +54,7 @@ fn remove() -> Result<(), String> {
         let _ = fs::rename(&parked, &exe);
         return Err(problem);
     }
+    pastegrab_os::unregister_native_messaging(pastegrab_bridge::HOST_NAME);
     pastegrab_deploy::unregister().map_err(|e| e.to_string())
 }
 

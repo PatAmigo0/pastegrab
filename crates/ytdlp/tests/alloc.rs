@@ -105,6 +105,7 @@ fn progress_lines_do_not_allocate() {
                 plan: &plan,
                 source: &source,
                 work_dir: &work,
+                route: &pastegrab_domain::network::DownloadRoute::Direct,
             },
             &snapshots,
             &Cancel::default(),

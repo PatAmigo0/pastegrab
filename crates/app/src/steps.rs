@@ -11,8 +11,8 @@ use crate::cancel::Cancel;
 use crate::failure::Failure;
 use crate::network::SharedNetwork;
 use crate::ports::{
-    FetchRequest, Fetcher, Files, MediaProbe, ProgressSink, Resolved, Resolver, SettingsStore,
-    Transcoder,
+    FetchRequest, Fetcher, Files, MediaProbe, ProbeRequest, ProgressSink, Resolved, Resolver,
+    SettingsStore, Transcoder,
 };
 use crate::queue::{ConvertTask, FetchTask, ProbeTask};
 
@@ -34,30 +34,37 @@ pub struct Ports {
     pub network: SharedNetwork,
 }
 
-/// Asks the first resolver that accepts the link.
+/// Asks the first resolver that accepts the link and its route.
 ///
 /// # Errors
 ///
-/// `Unsupported` when no resolver accepts it, otherwise the resolver's failure.
+/// `Unsupported` when no resolver accepts them, otherwise the resolver's failure.
 pub fn probe(ports: &Ports, task: &ProbeTask, cancel: &Cancel) -> Result<Resolved, Failure> {
     let resolver = ports
         .resolvers
         .iter()
-        .find(|r| r.accepts(&task.link))
+        .find(|r| r.accepts(&task.link) && r.supports_route(&task.route))
         .ok_or_else(|| {
             Failure::new(
                 FailureKind::Unsupported,
                 format!("no resolver for {}", task.link.url),
             )
         })?;
-    resolver.resolve(&task.link, &task.work_dir, task.impersonate, cancel)
+    let request = ProbeRequest {
+        link: &task.link,
+        work_dir: &task.work_dir,
+        impersonate: task.impersonate,
+        route: &task.route,
+    };
+    resolver.resolve(request, cancel)
 }
 
-/// Downloads with the first fetcher that accepts the source.
+/// Downloads with the first fetcher that accepts the source and its route.
 ///
 /// # Errors
 ///
-/// The fetcher's failure, or `Internal` when none accepts the source.
+/// The fetcher's failure; `Expired` when the source can't go through the browser, which sends
+/// the job back to a probe on the browser's route; `Internal` when nothing accepts the source.
 pub fn fetch(
     ports: &Ports,
     task: &FetchTask,
@@ -67,12 +74,22 @@ pub fn fetch(
     let fetcher = ports
         .fetchers
         .iter()
-        .find(|f| f.accepts(&task.source))
-        .ok_or_else(|| Failure::internal("no fetcher for this source"))?;
+        .find(|f| f.accepts(&task.source) && f.supports_route(&task.route))
+        .ok_or_else(|| {
+            if task.route.is_browser() {
+                Failure::new(
+                    FailureKind::Expired,
+                    "the probed source can't go through the browser",
+                )
+            } else {
+                Failure::internal("no fetcher for this source")
+            }
+        })?;
     let request = FetchRequest {
         plan: &task.plan,
         source: &task.source,
         work_dir: &task.work_dir,
+        route: &task.route,
     };
     fetcher.fetch(request, progress, cancel)
 }
