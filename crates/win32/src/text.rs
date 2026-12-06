@@ -1,5 +1,6 @@
 //! The board in the person's words.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::time::Duration;
 
@@ -15,85 +16,89 @@ use pastegrab_i18n::{Failures, Strings};
 const SEPARATOR: &str = " · ";
 
 /// Primary title shown on line 1 of the file column.
-pub(crate) fn row_title(row: &Row) -> String {
+pub(crate) fn row_title(row: &Row) -> Cow<'_, str> {
     if let Some(title) = &row.title
         && !title.trim().is_empty()
     {
-        return title.clone();
+        return Cow::Borrowed(title.as_str());
     }
-    readable_url(&row.url)
+    Cow::Owned(readable_url(&row.url))
 }
 
 /// Secondary metadata line shown under the title: site, length, format and size.
-pub(crate) fn row_subtitle(row: &Row, s: &Strings) -> String {
-    let mut parts = vec![host(&row.url).to_owned()];
+pub(crate) fn write_row_subtitle(out: &mut String, row: &Row, s: &Strings) {
+    out.clear();
+    out.push_str(host(&row.url));
     if let Some(secs) = row.duration {
-        parts.push((s.duration)(secs));
+        out.push_str(SEPARATOR);
+        out.push_str(&(s.duration)(secs));
     }
-    parts.push(profile_badge(row.profile).to_owned());
+    out.push_str(SEPARATOR);
+    out.push_str(profile_badge(row.profile));
     if let Some(bytes) = row.file_size {
-        parts.push((s.exact_size)(bytes));
+        out.push_str(SEPARATOR);
+        out.push_str(&(s.exact_size)(bytes));
     } else if let Some(bytes) = row.plan.as_ref().and_then(|p| p.expected_bytes) {
-        parts.push((s.size)(bytes));
+        out.push_str(SEPARATOR);
+        out.push_str(&(s.size)(bytes));
     }
-    parts.join(SEPARATOR)
 }
 
 /// The state column's primary line (also exposed to screen readers).
-pub(crate) fn state(row: &Row, s: &Strings) -> String {
+pub(crate) fn state<'a>(row: &Row, s: &'a Strings) -> Cow<'a, str> {
     let states = &s.states;
     match row.state {
-        JobState::Queued => states.queued.into(),
-        JobState::Probing => states.probing.into(),
+        JobState::Queued => Cow::Borrowed(states.queued),
+        JobState::Probing => Cow::Borrowed(states.probing),
         JobState::Ready => match (
             row.no_plan,
             row.plan.as_ref().and_then(|p| p.expected_bytes),
         ) {
-            (Some(reason), _) => no_plan(reason, s).into(),
-            (None, Some(bytes)) => format!("{}, {}", states.ready, (s.size)(bytes)),
-            (None, None) => states.ready.into(),
+            (Some(reason), _) => Cow::Borrowed(no_plan(reason, s)),
+            (None, Some(bytes)) => Cow::Owned(format!("{}, {}", states.ready, (s.size)(bytes))),
+            (None, None) => Cow::Borrowed(states.ready),
         },
         JobState::Fetching | JobState::Fetched | JobState::Converting => running(row, s),
-        JobState::Done => states.done.into(),
-        JobState::Paused(_) => states.paused.into(),
-        JobState::Cancelled => states.cancelled.into(),
-        JobState::Failed(kind) => failure(kind, s).into(),
+        JobState::Done => Cow::Borrowed(states.done),
+        JobState::Paused(_) => Cow::Borrowed(states.paused),
+        JobState::Cancelled => Cow::Borrowed(states.cancelled),
+        JobState::Failed(kind) => Cow::Borrowed(failure(kind, s)),
     }
 }
 
 /// Secondary hint line in the state column when no progress bar is drawn.
-pub(crate) fn state_subline(row: &Row, s: &Strings) -> Option<String> {
+pub(crate) fn state_subline<'a>(row: &'a Row, s: &'a Strings) -> Option<Cow<'a, str>> {
     match row.state {
-        JobState::Ready => Some(match row.no_plan {
-            Some(reason) => no_plan(reason, s).to_owned(),
-            None => s.ready_hint.to_owned(),
-        }),
+        JobState::Ready => Some(Cow::Borrowed(match row.no_plan {
+            Some(reason) => no_plan(reason, s),
+            None => s.ready_hint,
+        })),
         JobState::Done => row
             .file
             .as_ref()
             .and_then(|p| p.file_name())
-            .map(|name| name.to_string_lossy().into_owned()),
-        JobState::Failed(kind) => Some(failure_hint(kind, s).to_owned()),
+            .map(|name| name.to_string_lossy()),
+        JobState::Failed(kind) => Some(Cow::Borrowed(failure_hint(kind, s))),
         _ => None,
     }
 }
 
-fn running(row: &Row, s: &Strings) -> String {
+fn running<'a>(row: &Row, s: &'a Strings) -> Cow<'a, str> {
     let states = &s.states;
     let Some((phase, progress)) = row.progress else {
-        return if row.state == JobState::Converting {
-            states.converting.into()
+        return Cow::Borrowed(if row.state == JobState::Converting {
+            states.converting
         } else {
-            states.downloading.into()
-        };
+            states.downloading
+        });
     };
     let word = match phase {
         Phase::Download => states.downloading,
-        Phase::Merge => return states.merging.into(),
+        Phase::Merge => return Cow::Borrowed(states.merging),
         Phase::Convert => states.converting,
     };
     let Some(percent) = percent(progress) else {
-        return word.into();
+        return Cow::Borrowed(word);
     };
     let mut text = match progress
         .speed
@@ -111,7 +116,7 @@ fn running(row: &Row, s: &Strings) -> String {
         text.push_str(SEPARATOR);
         text.push_str(&(s.duration)(eta));
     }
-    text
+    Cow::Owned(text)
 }
 
 fn percent(progress: Progress) -> Option<u64> {
@@ -337,6 +342,7 @@ fn host(url: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use std::path::PathBuf;
 
     use pastegrab_app::Failure;
@@ -352,8 +358,14 @@ mod tests {
 
     use super::{
         card_detail, card_title, failure_offers_browser, failure_report, notice, parse_fragment,
-        row_subtitle, row_title, state, state_subline, tutorial_prompt,
+        row_title, state, state_subline, tutorial_prompt, write_row_subtitle,
     };
+
+    fn row_subtitle(row: &Row, s: &pastegrab_i18n::Strings) -> String {
+        let mut out = String::new();
+        write_row_subtitle(&mut out, row, s);
+        out
+    }
 
     fn row(state: JobState) -> Row {
         Row {
@@ -471,6 +483,12 @@ mod tests {
         let mut done = row(JobState::Done);
         done.file = Some(PathBuf::from("C:\\Videos\\Забег.mp4"));
         done.file_size = Some(64_000_000);
+        assert!(matches!(
+            row_title(&done),
+            Cow::Borrowed("Забег на 100 метров")
+        ));
+        assert!(matches!(state(&done, &RU), Cow::Borrowed("Готово")));
+        assert!(matches!(state_subline(&done, &RU), Some(Cow::Borrowed(_))));
         assert_eq!(
             row_subtitle(&done, &RU),
             "youtube.com · 2:41:04 · MP4 · 64 МБ"

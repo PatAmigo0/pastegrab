@@ -9,10 +9,11 @@ use pastegrab_i18n::RU;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, COLOR_BTNSHADOW, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT,
-    COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateSolidBrush, DRAW_TEXT_FORMAT,
-    DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
-    DeleteObject, DrawTextW, FillRect, FrameRect, GetDC, GetSysColor, GetSysColorBrush, HDC, HFONT,
-    ReleaseDC, SYS_COLOR_INDEX, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, DC_BRUSH, DRAW_TEXT_FORMAT, DT_CALCRECT,
+    DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DrawTextW,
+    FillRect, FrameRect, GetDC, GetStockObject, GetSysColor, GetSysColorBrush, HBRUSH, HDC, HFONT,
+    ReleaseDC, SYS_COLOR_INDEX, SelectObject, SetBkMode, SetDCBrushColor, SetTextColor,
+    TRANSPARENT,
 };
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
@@ -276,10 +277,41 @@ pub(super) fn hit(
     cell::hit(row, from_win(rect), point.x, point.y, dpi, widths)
 }
 
+/// Fills `rect` with `color` through the stock `DC_BRUSH`, allocating zero GDI handles.
+///
+/// # Safety
+///
+/// `hdc` must be a valid device context for the current thread.
+pub(super) unsafe fn fill_solid(hdc: HDC, rect: &RECT, color: u32) {
+    // SAFETY: `GetStockObject(DC_BRUSH)` returns a shared stock brush that needs no deletion.
+    unsafe {
+        let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
+        let prev = SetDCBrushColor(hdc, COLORREF(color));
+        FillRect(hdc, &raw const *rect, brush);
+        SetDCBrushColor(hdc, prev);
+    }
+}
+
+/// Frames `rect` with a 1-px `color` border through the stock `DC_BRUSH`, allocating zero GDI handles.
+///
+/// # Safety
+///
+/// `hdc` must be a valid device context for the current thread.
+pub(super) unsafe fn frame_solid(hdc: HDC, rect: &RECT, color: u32) {
+    // SAFETY: `GetStockObject(DC_BRUSH)` returns a shared stock brush that needs no deletion.
+    unsafe {
+        let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
+        let prev = SetDCBrushColor(hdc, COLORREF(color));
+        FrameRect(hdc, &raw const *rect, brush);
+        SetDCBrushColor(hdc, prev);
+    }
+}
+
 /// Cached visual state passed into every row repaint.
 pub(super) struct PaintContext<'a> {
     pub(super) rows: &'a [Row],
     pub(super) fades: &'a RowFades,
+    pub(super) scratch: &'a RefCell<String>,
     pub(super) theme: Option<&'a ProgressTheme>,
     pub(super) high_contrast: bool,
     pub(super) dpi: i32,
@@ -329,17 +361,19 @@ fn subitem(list: HWND, draw: &mut NMLVCUSTOMDRAW, ctx: &PaintContext<'_>) -> u32
         bold: ctx.bold,
     };
     if draw.iSubItem == 0 {
-        canvas.title_cell(list, row, selected, row_alpha);
+        canvas.title_cell(list, row, selected, row_alpha, ctx.scratch);
         return CDRF_SKIPDEFAULT;
     }
     if draw.iSubItem != STATE_COLUMN {
         return CDRF_DODEFAULT;
     }
     if !row.state.is_over() {
+        let state_text = text::state(row, &RU);
+        let sub = text::state_subline(row, &RU);
         canvas.cancellable(
             list,
-            &text::state(row, &RU),
-            text::state_subline(row, &RU).as_deref(),
+            &state_text,
+            sub.as_deref(),
             row.permille(),
             selected,
             row_alpha,
@@ -347,10 +381,15 @@ fn subitem(list: HWND, draw: &mut NMLVCUSTOMDRAW, ctx: &PaintContext<'_>) -> u32
         return CDRF_SKIPDEFAULT;
     }
     if row.state == JobState::Done && row.file.is_some() {
+        let mut label = ctx.scratch.borrow_mut();
+        label.clear();
+        label.push_str("✓ ");
+        label.push_str(&text::state(row, &RU));
+        let sub = text::state_subline(row, &RU);
         canvas.done(
             list,
-            &format!("✓ {}", text::state(row, &RU)),
-            text::state_subline(row, &RU).as_deref(),
+            &label,
+            sub.as_deref(),
             selected,
             row_alpha,
             buttons_alpha.min(row_alpha),
@@ -359,10 +398,12 @@ fn subitem(list: HWND, draw: &mut NMLVCUSTOMDRAW, ctx: &PaintContext<'_>) -> u32
         return CDRF_SKIPDEFAULT;
     }
     if matches!(row.state, JobState::Failed(_)) {
+        let state_text = text::state(row, &RU);
+        let sub = text::state_subline(row, &RU);
         canvas.failed(
             list,
-            &text::state(row, &RU),
-            text::state_subline(row, &RU).as_deref(),
+            &state_text,
+            sub.as_deref(),
             selected,
             row_alpha,
             ctx.button_widths,
@@ -370,13 +411,8 @@ fn subitem(list: HWND, draw: &mut NMLVCUSTOMDRAW, ctx: &PaintContext<'_>) -> u32
         return CDRF_SKIPDEFAULT;
     }
     if row.state == JobState::Cancelled {
-        canvas.cancelled(
-            list,
-            &text::state(row, &RU),
-            selected,
-            row_alpha,
-            ctx.button_widths,
-        );
+        let state_text = text::state(row, &RU);
+        canvas.cancelled(list, &state_text, selected, row_alpha, ctx.button_widths);
         return CDRF_SKIPDEFAULT;
     }
     CDRF_DODEFAULT
@@ -405,9 +441,7 @@ impl Canvas {
                     right: self.cell.right,
                     bottom: self.cell.bottom,
                 };
-                let brush = CreateSolidBrush(COLORREF(ROW_DIVIDER));
-                FillRect(self.hdc, &raw const line, brush);
-                let _ = DeleteObject(brush.into());
+                fill_solid(self.hdc, &line, ROW_DIVIDER);
             }
         }
     }
@@ -420,7 +454,14 @@ impl Canvas {
         }
     }
 
-    fn title_cell(&self, list: HWND, row: &Row, selected: bool, alpha: u8) {
+    fn title_cell(
+        &self,
+        list: HWND,
+        row: &Row,
+        selected: bool,
+        alpha: u8,
+        scratch: &RefCell<String>,
+    ) {
         let (back, fore) = colors(list, selected);
         let (bg, fg) = (sys_color(back), sys_color(fore));
         let sub_fg = self.muted_color(fg, selected);
@@ -435,7 +476,8 @@ impl Canvas {
         let (r1, r2) = cell::two_lines(area, self.dpi);
         let (mut line1, mut line2) = (to_win(r1), to_win(r2));
         let title = text::row_title(row);
-        let subtitle = text::row_subtitle(row, &RU);
+        let mut subtitle = scratch.borrow_mut();
+        text::write_row_subtitle(&mut subtitle, row, &RU);
         // SAFETY: `self.hdc` and both fonts outlive this paint notification.
         unsafe {
             SetBkMode(self.hdc, TRANSPARENT);
@@ -663,20 +705,22 @@ impl Canvas {
             COLOR_BTNSHADOW
         };
         let text_color = COLORREF(motion::blend(bg, sys_color(COLOR_BTNTEXT), alpha));
-        // SAFETY: system brushes need no release; blended brushes are deleted before returning.
+        // SAFETY: system brushes and stock DC_BRUSH need no release.
         unsafe {
             if alpha == u8::MAX {
                 FillRect(self.hdc, &raw const rect, GetSysColorBrush(COLOR_BTNFACE));
                 FrameRect(self.hdc, &raw const rect, GetSysColorBrush(border_index));
             } else {
-                let fill =
-                    CreateSolidBrush(COLORREF(motion::blend(bg, sys_color(COLOR_BTNFACE), alpha)));
-                FillRect(self.hdc, &raw const rect, fill);
-                let _ = DeleteObject(fill.into());
-                let border =
-                    CreateSolidBrush(COLORREF(motion::blend(bg, sys_color(border_index), alpha)));
-                FrameRect(self.hdc, &raw const rect, border);
-                let _ = DeleteObject(border.into());
+                fill_solid(
+                    self.hdc,
+                    &rect,
+                    motion::blend(bg, sys_color(COLOR_BTNFACE), alpha),
+                );
+                frame_solid(
+                    self.hdc,
+                    &rect,
+                    motion::blend(bg, sys_color(border_index), alpha),
+                );
             }
             SetBkMode(self.hdc, TRANSPARENT);
             SetTextColor(self.hdc, text_color);

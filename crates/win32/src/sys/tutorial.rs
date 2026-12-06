@@ -9,8 +9,9 @@ use pastegrab_i18n::RU;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, COLOR_BTNFACE, COLOR_BTNSHADOW, COLOR_HIGHLIGHT, COLOR_WINDOWTEXT, CreatePen,
-    CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetSysColor, GetSysColorBrush, HBRUSH, HDC,
-    HFONT, InvalidateRect, PAINTSTRUCT, PS_SOLID, Polygon, SelectObject, SetBkColor, SetTextColor,
+    CreateSolidBrush, DC_BRUSH, DeleteObject, EndPaint, FillRect, GetStockObject, GetSysColor,
+    GetSysColorBrush, HBRUSH, HDC, HFONT, InvalidateRect, PAINTSTRUCT, PS_SOLID, Polygon,
+    SelectObject, SetBkColor, SetDCBrushColor, SetTextColor,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::{SS_CENTERIMAGE, SS_NOPREFIX};
@@ -27,6 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 use super::fade::{self, Fade};
+use super::rows;
 use crate::cell::scale;
 use crate::text;
 
@@ -505,9 +507,7 @@ unsafe extern "system" fn outline_proc(
                 if high_contrast {
                     FillRect(hdc, &raw const rect, GetSysColorBrush(COLOR_HIGHLIGHT));
                 } else {
-                    let brush = CreateSolidBrush(COLORREF(ACCENT));
-                    FillRect(hdc, &raw const rect, brush);
-                    let _ = DeleteObject(brush.into());
+                    rows::fill_solid(hdc, &rect, ACCENT);
                 }
                 let _ = EndPaint(hwnd, &raw const ps);
             }
@@ -542,9 +542,7 @@ unsafe extern "system" fn backdrop_proc(
                 if high_contrast {
                     FillRect(hdc, &raw const rect, GetSysColorBrush(COLOR_BTNFACE));
                 } else {
-                    let bg = CreateSolidBrush(COLORREF(PANEL_BG));
-                    FillRect(hdc, &raw const rect, bg);
-                    let _ = DeleteObject(bg.into());
+                    rows::fill_solid(hdc, &rect, PANEL_BG);
                 }
 
                 let stripe_h = scale(3, dpi).max(2);
@@ -557,9 +555,7 @@ unsafe extern "system" fn backdrop_proc(
                 if high_contrast {
                     FillRect(hdc, &raw const stripe, GetSysColorBrush(COLOR_HIGHLIGHT));
                 } else {
-                    let accent = CreateSolidBrush(COLORREF(ACCENT));
-                    FillRect(hdc, &raw const stripe, accent);
-                    let _ = DeleteObject(accent.into());
+                    rows::fill_solid(hdc, &stripe, ACCENT);
                 }
 
                 // Step indicator pills next to «Шаг N из 5».
@@ -568,16 +564,6 @@ unsafe extern "system" fn backdrop_proc(
                 let dot_gap = scale(6, dpi);
                 let dot_y = scale(64, dpi) + (scale(32, dpi) - dot_h) / 2;
                 let start_x = scale(130, dpi);
-                let active_brush = if high_contrast {
-                    GetSysColorBrush(COLOR_HIGHLIGHT)
-                } else {
-                    CreateSolidBrush(COLORREF(ACCENT))
-                };
-                let idle_brush = if high_contrast {
-                    GetSysColorBrush(COLOR_BTNSHADOW)
-                } else {
-                    CreateSolidBrush(COLORREF(DOT_INACTIVE))
-                };
                 for idx in 1..=STEPS.len() {
                     let x = start_x + i32::try_from(idx - 1).unwrap_or(0) * (dot_w + dot_gap);
                     let pill = RECT {
@@ -586,16 +572,21 @@ unsafe extern "system" fn backdrop_proc(
                         right: x + dot_w,
                         bottom: dot_y + dot_h,
                     };
-                    let brush = if idx <= active_step {
-                        active_brush
+                    if high_contrast {
+                        let brush = if idx <= active_step {
+                            GetSysColorBrush(COLOR_HIGHLIGHT)
+                        } else {
+                            GetSysColorBrush(COLOR_BTNSHADOW)
+                        };
+                        FillRect(hdc, &raw const pill, brush);
                     } else {
-                        idle_brush
-                    };
-                    FillRect(hdc, &raw const pill, brush);
-                }
-                if !high_contrast {
-                    let _ = DeleteObject(active_brush.into());
-                    let _ = DeleteObject(idle_brush.into());
+                        let color = if idx <= active_step {
+                            ACCENT
+                        } else {
+                            DOT_INACTIVE
+                        };
+                        rows::fill_solid(hdc, &pill, color);
+                    }
                 }
                 let _ = EndPaint(hwnd, &raw const ps);
             }
@@ -622,9 +613,7 @@ unsafe extern "system" fn arrow_proc(
                 let hdc = BeginPaint(hwnd, &raw mut ps);
                 let mut rect = RECT::default();
                 let _ = GetClientRect(hwnd, &raw mut rect);
-                let key_brush = CreateSolidBrush(ARROW_KEY);
-                FillRect(hdc, &raw const rect, key_brush);
-                let _ = DeleteObject(key_brush.into());
+                rows::fill_solid(hdc, &rect, ARROW_KEY.0);
 
                 let packed = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
                 let dir_down = (packed & 0xF) == (ArrowDir::Down as isize);
@@ -634,9 +623,9 @@ unsafe extern "system" fn arrow_proc(
                 } else {
                     ACCENT
                 };
-                let brush = CreateSolidBrush(COLORREF(fill_color));
+                let prev_color = SetDCBrushColor(hdc, COLORREF(fill_color));
                 let pen = CreatePen(PS_SOLID, 2, COLORREF(0x00FF_FFFF));
-                let old_brush = SelectObject(hdc, brush.into());
+                let old_brush = SelectObject(hdc, GetStockObject(DC_BRUSH));
                 let old_pen = SelectObject(hdc, pen.into());
 
                 let w = rect.right - rect.left;
@@ -704,7 +693,7 @@ unsafe extern "system" fn arrow_proc(
 
                 SelectObject(hdc, old_brush);
                 SelectObject(hdc, old_pen);
-                let _ = DeleteObject(brush.into());
+                SetDCBrushColor(hdc, prev_color);
                 let _ = DeleteObject(pen.into());
                 let _ = EndPaint(hwnd, &raw const ps);
             }

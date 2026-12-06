@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -564,6 +565,7 @@ struct Ui {
     tray: Tray,
     fade: Fade,
     row_fades: RowFades,
+    paint_scratch: RefCell<String>,
     button_widths: Cell<ButtonWidths>,
     row_height: RefCell<Option<RowHeight>>,
     progress_theme: RefCell<Option<ProgressTheme>>,
@@ -625,6 +627,7 @@ impl Ui {
             tray: Tray::new(),
             fade: Fade::default(),
             row_fades: RowFades::default(),
+            paint_scratch: RefCell::new(String::with_capacity(128)),
             button_widths: Cell::new(ButtonWidths::default()),
             row_height: RefCell::new(None),
             progress_theme: RefCell::new(None),
@@ -1545,7 +1548,7 @@ impl Ui {
                     let text = match (row, info.item.iSubItem) {
                         (Some(row), 0) => text::row_title(row),
                         (Some(row), _) => text::state(row, &RU),
-                        (None, _) => String::new(),
+                        (None, _) => Cow::Borrowed(""),
                     };
                     fill(info.item.pszText, info.item.cchTextMax, &text);
                 }
@@ -1559,6 +1562,7 @@ impl Ui {
                 let ctx = PaintContext {
                     rows: board.rows(),
                     fades: &self.row_fades,
+                    scratch: &self.paint_scratch,
                     theme: theme.as_ref(),
                     high_contrast: self.high_contrast.get(),
                     dpi: self.dpi.get(),
@@ -2037,21 +2041,13 @@ unsafe extern "system" fn banner_bg_proc(
                     FillRect(hdc, &raw const bar, GetSysColorBrush(COLOR_HIGHLIGHT));
                     FrameRect(hdc, &raw const rect, GetSysColorBrush(COLOR_BTNSHADOW));
                 } else {
-                    let bg = CreateSolidBrush(COLORREF(BANNER_BG));
-                    FillRect(hdc, &raw const rect, bg);
-                    let _ = DeleteObject(bg.into());
-
-                    let border = CreateSolidBrush(COLORREF(BANNER_BORDER));
-                    FrameRect(hdc, &raw const rect, border);
-                    let _ = DeleteObject(border.into());
-
+                    rows::fill_solid(hdc, &rect, BANNER_BG);
+                    rows::frame_solid(hdc, &rect, BANNER_BORDER);
                     let bar = RECT {
                         right: rect.left + bar_w,
                         ..rect
                     };
-                    let accent = CreateSolidBrush(COLORREF(BANNER_ACCENT));
-                    FillRect(hdc, &raw const bar, accent);
-                    let _ = DeleteObject(accent.into());
+                    rows::fill_solid(hdc, &bar, BANNER_ACCENT);
                 }
                 let _ = EndPaint(hwnd, &raw const ps);
             }
