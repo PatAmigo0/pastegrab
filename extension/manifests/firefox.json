@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "pastegrab",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Скачивает видео в pastegrab через сеть, VPN и вход этого браузера",
   "browser_specific_settings": {
     "gecko": {

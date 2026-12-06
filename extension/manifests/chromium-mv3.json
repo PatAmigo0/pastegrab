@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "pastegrab",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Скачивает видео в pastegrab через сеть, VPN и вход этого браузера",
   "minimum_chrome_version": "109",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA7DgV7Ys6AcR1Uj4srhuC2eZxK6KQ2cd4FMAdSnom/w/QMa3QPq9PlCQQKZV42KSI6QXJCmkv7BFbDK3l7FH/eoeRhnXr++624ydISvaDERtz/kbw/J2TCrQ5AMnCPRKusLdnqudfx5rzjOMJvL+Djn8565oFvZkHsIW8NFALiNbmf1YwcMNnMnKVsEh4/Xw/W47ysMLeqRBsb0xAxjMNOCGazp+DHur/QHv2BceKawHePA/bXE88/woVeuBf8ruBn0XHEnVhlwExE8PxekSfcmTdovnfezrk0COTSWF7Po3mBrOtX3/29cVfRGUZO4tf39Yc1DdHyx1AkJ2LKLabvQIDAQAB",
