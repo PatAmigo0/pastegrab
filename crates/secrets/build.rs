@@ -146,7 +146,8 @@ fn xor_pair(plain: &str) -> (Vec<u8>, Vec<u8>) {
 fn masked_telegram(telegram: &Telegram) -> String {
     let (token, mask) = xor_pair(&telegram.token);
     format!(
-        "const TELEGRAM: Option<(&[u8], &[u8], i64)> = Some((&{token:?}, &{mask:?}, {}));\n",
+        "#[allow(clippy::unreadable_literal, reason = \"a chat id is read whole\")]\n\
+         const TELEGRAM: Option<(&[u8], &[u8], i64)> = Some((&{token:?}, &{mask:?}, {}));\n",
         telegram.chat_id
     )
 }
