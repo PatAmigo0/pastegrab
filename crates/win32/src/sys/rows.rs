@@ -10,9 +10,9 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, W
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, COLOR_BTNSHADOW, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT,
     COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateSolidBrush, DRAW_TEXT_FORMAT,
-    DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject,
-    DrawTextW, FillRect, FrameRect, GetDC, GetSysColor, GetSysColorBrush, HDC, HFONT, ReleaseDC,
-    SYS_COLOR_INDEX, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+    DeleteObject, DrawTextW, FillRect, FrameRect, GetDC, GetSysColor, GetSysColorBrush, HDC, HFONT,
+    ReleaseDC, SYS_COLOR_INDEX, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
@@ -224,6 +224,31 @@ pub(super) fn measure_buttons(list: HWND, font: HFONT) -> ButtonWidths {
         SelectObject(dc, prev);
         ReleaseDC(Some(list), dc);
         widths
+    }
+}
+
+/// Pixel height of `text` wrapped at `width` in `font`, as a word-wrapping static draws it.
+pub(super) fn wrapped_height(window: HWND, font: HFONT, text: &str, width: i32) -> Option<i32> {
+    // SAFETY: the DC is restored and released before returning.
+    unsafe {
+        let dc = GetDC(Some(window));
+        if dc.is_invalid() {
+            return None;
+        }
+        let prev = SelectObject(dc, font.into());
+        let mut rect = RECT {
+            right: width,
+            ..RECT::default()
+        };
+        draw_text(
+            dc,
+            text,
+            &mut rect,
+            DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+        );
+        SelectObject(dc, prev);
+        ReleaseDC(Some(window), dc);
+        Some(rect.bottom - rect.top)
     }
 }
 

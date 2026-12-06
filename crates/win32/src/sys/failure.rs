@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
-use super::shell;
+use super::{rows, shell};
 use crate::cell::scale;
 use crate::text;
 
@@ -261,16 +261,18 @@ impl DialogState {
         );
         y += px(28);
 
+        let advice = text::failure_advice(self.kind, &RU);
+        let advice_h = rows::wrapped_height(hwnd, self.normal, advice, inner).unwrap_or(px(80));
         let _ = add_control(
             hwnd,
             w!("STATIC"),
-            text::failure_advice(self.kind, &RU),
+            advice,
             SS_NOPREFIX.0,
-            [px(16), y, inner, px(76)],
+            [px(16), y, inner, advice_h],
             0,
             self.normal,
         );
-        y += px(80);
+        y += advice_h + px(4);
 
         if let Some(countries) = &self.countries {
             let _ = add_control(
