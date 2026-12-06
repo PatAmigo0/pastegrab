@@ -29,6 +29,15 @@ const platformAdapter = {
     }
   },
 
+  async readPage(tabId) {
+    const [page] = await extApi.tabs.executeScript(tabId, {
+      code:
+        "({ html: document.documentElement.outerHTML, " +
+        "status: (performance.getEntriesByType('navigation')[0] || {}).responseStatus || 200 })",
+    });
+    return page;
+  },
+
   scheduleKeepAlive() {
     // Persistent MV2 background page stays loaded while Firefox is open.
   },

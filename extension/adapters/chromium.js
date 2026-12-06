@@ -46,6 +46,20 @@ const platformAdapter = {
     }
   },
 
+  async readPage(tabId) {
+    const [frame] = await extApi.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        const visit = performance.getEntriesByType("navigation")[0];
+        return {
+          html: document.documentElement.outerHTML,
+          status: (visit && visit.responseStatus) || 200,
+        };
+      },
+    });
+    return frame.result;
+  },
+
   scheduleKeepAlive(onWake) {
     if (!extApi.alarms) return;
     extApi.alarms.create("pastegrab-bridge-wake", { periodInMinutes: 0.5 });

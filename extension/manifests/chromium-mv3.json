@@ -9,7 +9,8 @@
     "nativeMessaging",
     "declarativeNetRequest",
     "activeTab",
-    "alarms"
+    "alarms",
+    "scripting"
   ],
   "host_permissions": [
     "<all_urls>"
