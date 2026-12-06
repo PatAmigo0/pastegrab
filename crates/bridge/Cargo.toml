@@ -1,0 +1,18 @@
+[package]
+name = "pastegrab-bridge"
+version = "0.1.0"
+description = "Loopback HTTP bridge and Native Messaging host for modular browser extensions"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.23"
+getrandom = "0.2"
+pastegrab-domain = { path = "../domain" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

@@ -649,6 +649,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pastegrab-bridge"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "getrandom 0.2.17",
+ "pastegrab-domain",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "pastegrab-cli"
 version = "0.1.0"
 dependencies = [

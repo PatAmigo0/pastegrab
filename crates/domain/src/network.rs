@@ -1,8 +1,9 @@
 //! Network preferences, validated proxy URLs, credential redaction and geo-restriction parsing.
 
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use url::Url;
+use url::{Host, Url};
 
 /// Why a proxy address string was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,6 +215,163 @@ pub fn browser_id_from_progid(prog_id: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether pastegrab routes downloads through a connected browser extension.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum BridgeMode {
+    /// Direct first; retry once through an active browser extension on block or login walls.
+    #[default]
+    Auto,
+    /// Route every probe and download through a connected browser extension (privacy / VPN).
+    Always,
+    /// Never route downloads through browser extensions.
+    Off,
+}
+
+impl BridgeMode {
+    /// Stable string for `settings.json`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Off => "off",
+        }
+    }
+
+    /// Parses a saved value from `settings.json`.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "always" => Some(Self::Always),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+/// One live browser extension currently connected to the local bridge.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ConnectedBrowser {
+    /// Ephemeral session identifier assigned by the extension.
+    pub peer_id: String,
+    /// Normalized browser identifier (e.g. `"chrome"`, `"edge"`, `"firefox"`, `"yandex"`).
+    pub browser_id: String,
+    /// Human-readable browser name reported by the extension.
+    pub browser_name: String,
+    /// Extension version string.
+    pub version: String,
+}
+
+/// Network path chosen for a single probe or download attempt.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub enum DownloadRoute {
+    /// Direct connection or configured Windows/manual proxy.
+    #[default]
+    Direct,
+    /// Through a connected browser extension (explicit `peer_id` or automatic pick).
+    Browser(Option<String>),
+}
+
+impl DownloadRoute {
+    /// Whether this route uses the browser extension bridge.
+    #[must_use]
+    pub const fn is_browser(&self) -> bool {
+        matches!(self, Self::Browser(_))
+    }
+
+    /// Explicit target peer identifier when pinned to a specific browser session.
+    #[must_use]
+    pub fn peer_id(&self) -> Option<&str> {
+        match self {
+            Self::Direct => None,
+            Self::Browser(peer) => peer.as_deref(),
+        }
+    }
+}
+
+/// Why a URL was refused by the browser bridge SSRF guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeUrlError {
+    /// URL could not be parsed.
+    Invalid,
+    /// Only `http` and `https` targets may be relayed.
+    UnsupportedScheme,
+    /// Loopback, unspecified or link-local target blocked to prevent SSRF.
+    DisallowedHost,
+}
+
+impl fmt::Display for BridgeUrlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Invalid => "invalid bridge target url",
+            Self::UnsupportedScheme => "unsupported bridge url scheme",
+            Self::DisallowedHost => "disallowed local bridge host",
+        })
+    }
+}
+
+impl std::error::Error for BridgeUrlError {}
+
+/// Validates that a URL relayed through a browser extension is public `http(s)`.
+///
+/// # Errors
+///
+/// [`BridgeUrlError`] for malformed URLs, non-HTTP schemes, or loopback/link-local hosts.
+pub fn validate_bridge_url(raw: &str) -> Result<Url, BridgeUrlError> {
+    let parsed = Url::parse(raw.trim()).map_err(|_| BridgeUrlError::Invalid)?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(BridgeUrlError::UnsupportedScheme);
+    }
+    match parsed.host() {
+        Some(Host::Domain(domain)) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty() || lower == "localhost" || lower.ends_with(".localhost") {
+                return Err(BridgeUrlError::DisallowedHost);
+            }
+            if let Ok(ip) = lower.parse::<IpAddr>()
+                && is_disallowed_ip(ip)
+            {
+                return Err(BridgeUrlError::DisallowedHost);
+            }
+        }
+        Some(Host::Ipv4(ip)) if is_disallowed_v4(ip) => {
+            return Err(BridgeUrlError::DisallowedHost);
+        }
+        Some(Host::Ipv6(ip)) if is_disallowed_v6(ip) => {
+            return Err(BridgeUrlError::DisallowedHost);
+        }
+        Some(Host::Ipv4(_) | Host::Ipv6(_)) => {}
+        None => return Err(BridgeUrlError::Invalid),
+    }
+    Ok(parsed)
+}
+
+const fn is_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_disallowed_v4(v4),
+        IpAddr::V6(v6) => is_disallowed_v6(v6),
+    }
+}
+
+const fn is_disallowed_v4(ip: Ipv4Addr) -> bool {
+    ip.is_loopback() || ip.is_unspecified() || ip.is_link_local()
+}
+
+const fn is_disallowed_v6(ip: Ipv6Addr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
+    }
+    let seg0 = ip.segments()[0];
+    if (seg0 & 0xffc0) == 0xfe80 {
+        return true;
+    }
+    match ip.to_ipv4_mapped() {
+        Some(v4) => is_disallowed_v4(v4),
+        None => false,
+    }
+}
+
 /// Runtime network preferences shared by resolvers, fetchers and updates.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NetworkConfig {
@@ -348,8 +506,9 @@ fn redact_url_userinfo(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        BrowserChoice, DetectedBrowser, ProxyParseError, ProxyUrl, browser_id_from_progid,
-        extract_geo_countries, parse_win_proxy_server, redact_secrets,
+        BridgeMode, BridgeUrlError, BrowserChoice, DetectedBrowser, ProxyParseError, ProxyUrl,
+        browser_id_from_progid, extract_geo_countries, parse_win_proxy_server, redact_secrets,
+        validate_bridge_url,
     };
 
     #[test]
@@ -464,5 +623,44 @@ You might want to use a VPN or a proxy server (with --proxy) to workaround.";
             Some("firefox")
         );
         assert_eq!(browser_id_from_progid("ChromeHTML"), Some("chrome"));
+    }
+
+    #[test]
+    fn bridge_mode_and_url_ssrf_guard() {
+        assert_eq!(BridgeMode::parse("auto"), Some(BridgeMode::Auto));
+        assert_eq!(BridgeMode::parse("ALWAYS"), Some(BridgeMode::Always));
+        assert_eq!(BridgeMode::parse("off"), Some(BridgeMode::Off));
+        assert_eq!(BridgeMode::parse("chrome"), None);
+
+        assert!(validate_bridge_url("https://olympics.com/ru/video/test").is_ok());
+        assert!(validate_bridge_url("http://example.org/clip.mp4").is_ok());
+        assert_eq!(
+            validate_bridge_url("file:///C:/Windows/win.ini").err(),
+            Some(BridgeUrlError::UnsupportedScheme)
+        );
+        assert_eq!(
+            validate_bridge_url("chrome://extensions").err(),
+            Some(BridgeUrlError::UnsupportedScheme)
+        );
+        assert_eq!(
+            validate_bridge_url("http://127.0.0.1:8080/secret").err(),
+            Some(BridgeUrlError::DisallowedHost)
+        );
+        assert_eq!(
+            validate_bridge_url("http://localhost./api").err(),
+            Some(BridgeUrlError::DisallowedHost)
+        );
+        assert_eq!(
+            validate_bridge_url("http://169.254.169.254/latest/meta-data").err(),
+            Some(BridgeUrlError::DisallowedHost)
+        );
+        assert_eq!(
+            validate_bridge_url("http://[::1]:9000/x").err(),
+            Some(BridgeUrlError::DisallowedHost)
+        );
+        assert_eq!(
+            validate_bridge_url("http://[::ffff:127.0.0.1]/x").err(),
+            Some(BridgeUrlError::DisallowedHost)
+        );
     }
 }

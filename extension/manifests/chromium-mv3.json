@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "pastegrab",
+  "version": "0.5.0",
+  "description": "Скачивает видео в pastegrab через сеть, VPN и вход этого браузера",
+  "minimum_chrome_version": "109",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA7DgV7Ys6AcR1Uj4srhuC2eZxK6KQ2cd4FMAdSnom/w/QMa3QPq9PlCQQKZV42KSI6QXJCmkv7BFbDK3l7FH/eoeRhnXr++624ydISvaDERtz/kbw/J2TCrQ5AMnCPRKusLdnqudfx5rzjOMJvL+Djn8565oFvZkHsIW8NFALiNbmf1YwcMNnMnKVsEh4/Xw/W47ysMLeqRBsb0xAxjMNOCGazp+DHur/QHv2BceKawHePA/bXE88/woVeuBf8ruBn0XHEnVhlwExE8PxekSfcmTdovnfezrk0COTSWF7Po3mBrOtX3/29cVfRGUZO4tf39Yc1DdHyx1AkJ2LKLabvQIDAQAB",
+  "permissions": [
+    "nativeMessaging",
+    "declarativeNetRequest",
+    "activeTab",
+    "alarms"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Скачать в pastegrab",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
