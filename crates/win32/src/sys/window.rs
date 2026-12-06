@@ -40,7 +40,7 @@ use windows::Win32::UI::Controls::{
     NM_CUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVKEYDOWN, WC_LISTVIEWW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetKeyState, SetFocus, VK_CONTROL, VK_DELETE,
+    EnableWindow, GetKeyState, SetFocus, VK_CONTROL, VK_DELETE, VK_INSERT, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BM_SETSTYLE, BN_CLICKED, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING,
@@ -59,8 +59,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
     WM_COPYDATA, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCCREATE, WM_NCDESTROY,
-    WM_NCHITTEST, WM_NOTIFY, WM_PAINT, WM_QUERYENDSESSION, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE,
-    WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER, WM_UPDATEUISTATE, WNDCLASSEXW, WS_CHILD,
+    WM_NCHITTEST, WM_NOTIFY, WM_PAINT, WM_PASTE, WM_QUERYENDSESSION, WM_SETFONT, WM_SETTINGCHANGE,
+    WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER, WM_UPDATEUISTATE, WNDCLASSEXW, WS_CHILD,
     WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
     WS_VISIBLE, WS_VSCROLL,
 };
@@ -87,7 +87,7 @@ pub(super) const CLASS: PCWSTR = w!("pastegrab");
 const BANNER_BG_CLASS: PCWSTR = w!("pastegrab_banner_bg");
 static BANNER_CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
 
-/// Ctrl+V outside the link box: paste the clipboard as a new link.
+/// Paste shortcut outside text boxes: read the clipboard as a new link.
 const WM_PASTE_ANYWHERE: u32 = WM_APP + 2;
 
 const MENU_OPEN: i32 = 1;
@@ -245,7 +245,12 @@ pub fn run(
         let mut msg = MSG::default();
         while GetMessageW(&raw mut msg, None, 0, 0).0 > 0 {
             let ctrl = GetKeyState(i32::from(VK_CONTROL.0)) < 0;
-            let paste = msg.message == WM_KEYDOWN && msg.wParam.0 == usize::from(b'V') && ctrl;
+            let shift = GetKeyState(i32::from(VK_SHIFT.0)) < 0;
+            let alt = GetKeyState(i32::from(VK_MENU.0)) < 0;
+            let paste = msg.message == WM_KEYDOWN
+                && !alt
+                && ((msg.wParam.0 == usize::from(b'V') && ctrl)
+                    || (msg.wParam.0 == usize::from(VK_INSERT.0) && shift && !ctrl));
             let ctrl_id = GetDlgCtrlID(msg.hwnd);
             if paste && ctrl_id != ID_LINK && ctrl_id != ID_FRAG_FROM && ctrl_id != ID_FRAG_TO {
                 let _ = PostMessageW(Some(hwnd), WM_PASTE_ANYWHERE, WPARAM(0), LPARAM(0));
@@ -700,7 +705,7 @@ impl Ui {
                 }
                 return None;
             }
-            WM_PASTE_ANYWHERE => self.pick_up(hwnd, true),
+            WM_PASTE | WM_PASTE_ANYWHERE => self.pick_up(hwnd, true),
             WM_CONTEXTMENU if wparam.0 == self.controls().list.0.addr() => self.context_menu(hwnd),
             WM_COPYDATA => return Some(self.copy_data(hwnd, lparam)),
             WM_CLOSE => self.close(hwnd),

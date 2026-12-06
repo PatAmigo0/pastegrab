@@ -406,7 +406,7 @@ A plain «Повторить» goes back to the route the paste asked for, and �
 
 ```
 ┌ pastegrab ────────────────────────────────────────────────────────┐
-│ [ Вставьте ссылку (Ctrl+V)                    ] [OK] [Меню ▾] [?] │
+│ [ Вставьте ссылку                             ] [OK] [Меню ▾] [?] │
 │ ┌───────┐ Название видео                                          │
 │ │ превью│ youtube.com · 2:41:04 · около 1,8 ГБ                    │
 │ └───────┘ [Для анализа ▾] [Авто: 720p ▾]               [Скачать]  │
@@ -438,7 +438,7 @@ The UI is Russian. The name pastegrab, format and codec names such as MP4, H.264
 
 The tutorial panel and the installer follow the same rules.
 
-- Ctrl+V anywhere pastes and analyzes, Enter downloads, Delete cancels the selected job, and Ctrl+O opens its folder. A double-click opens a finished file, and a row's right-click menu holds «Открыть», «Показать в папке», «Повторить» and «Отменить», each enabled only where it applies.
+- Ctrl+V or Shift+Insert anywhere pastes and analyzes, Enter downloads, Delete cancels the selected job, and Ctrl+O opens its folder. A double-click opens a finished file, and a row's right-click menu holds «Открыть», «Показать в папке», «Повторить» and «Отменить», each enabled only where it applies.
 - The job list is a virtual `LVS_OWNERDATA` ListView with progress drawn in custom draw. Memory stays flat however long the history gets, and no row owns a control.
 - The taskbar button shows total progress through `ITaskbarList3`. A tray balloon announces finished jobs while the window sits in the background.
 - `SetThreadExecutionState` keeps the PC awake while jobs run and releases it once the queue is empty.
