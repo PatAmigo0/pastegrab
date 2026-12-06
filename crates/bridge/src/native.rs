@@ -4,6 +4,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,9 @@ use crate::server::{EndpointInfo, EnqueueRequest, read_endpoint};
 
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const LAUNCH_WAIT: Duration = Duration::from_secs(6);
+/// Chrome 109 stops an extension's idle worker after 30 s, and a message from its native host
+/// counts as activity, so the host speaks up while the browser keeps it open.
+const PING_EVERY: Duration = Duration::from_secs(20);
 
 /// Reads one Native Messaging JSON frame from `reader`. Returns `Ok(None)` on clean EOF.
 ///
@@ -76,7 +80,11 @@ enum HostCommand {
 /// Fatal stdio errors.
 pub fn run_host(bridge_dir: &Path, launcher_exe: Option<&Path>) -> io::Result<()> {
     let mut stdin = io::stdin().lock();
-    let mut stdout = io::stdout().lock();
+    let out = Arc::new(Mutex::new(io::stdout()));
+    {
+        let out = Arc::clone(&out);
+        thread::spawn(move || ping_until_closed(&out, PING_EVERY));
+    }
 
     while let Some(raw) = read_frame(&mut stdin)? {
         let Ok(cmd) = serde_json::from_value::<HostCommand>(raw) else {
@@ -85,12 +93,12 @@ pub fn run_host(bridge_dir: &Path, launcher_exe: Option<&Path>) -> io::Result<()
         match cmd {
             HostCommand::Discover => {
                 if let Some(ep) = active_endpoint(bridge_dir) {
-                    write_frame(
-                        &mut stdout,
+                    send(
+                        &out,
                         &json!({ "type": "bridge_info", "port": ep.port, "token": ep.token }),
                     )?;
                 } else {
-                    write_frame(&mut stdout, &json!({ "type": "no_app" }))?;
+                    send(&out, &json!({ "type": "no_app" }))?;
                 }
             }
             HostCommand::Enqueue {
@@ -103,15 +111,15 @@ pub fn run_host(bridge_dir: &Path, launcher_exe: Option<&Path>) -> io::Result<()
                     None => launch_and_wait(bridge_dir, launcher_exe),
                 };
                 let Some(ep) = ep else {
-                    write_frame(
-                        &mut stdout,
+                    send(
+                        &out,
                         &json!({ "type": "error", "message": "pastegrab did not start" }),
                     )?;
                     continue;
                 };
                 // Hand bridge credentials to the extension first so it registers before fetch starts.
-                write_frame(
-                    &mut stdout,
+                send(
+                    &out,
                     &json!({ "type": "bridge_info", "port": ep.port, "token": ep.token }),
                 )?;
                 let body = EnqueueRequest {
@@ -120,10 +128,10 @@ pub fn run_host(bridge_dir: &Path, launcher_exe: Option<&Path>) -> io::Result<()
                     peer_id,
                 };
                 if post_enqueue(&ep, &body).is_ok() {
-                    write_frame(&mut stdout, &json!({ "type": "enqueued" }))?;
+                    send(&out, &json!({ "type": "enqueued" }))?;
                 } else {
-                    write_frame(
-                        &mut stdout,
+                    send(
+                        &out,
                         &json!({ "type": "error", "message": "failed to queue url" }),
                     )?;
                 }
@@ -131,6 +139,20 @@ pub fn run_host(bridge_dir: &Path, launcher_exe: Option<&Path>) -> io::Result<()
         }
     }
     Ok(())
+}
+
+fn send(out: &Mutex<impl Write>, value: &Value) -> io::Result<()> {
+    let mut writer = out.lock().unwrap_or_else(PoisonError::into_inner);
+    write_frame(&mut *writer, value)
+}
+
+fn ping_until_closed(out: &Mutex<impl Write>, every: Duration) {
+    loop {
+        thread::sleep(every);
+        if send(out, &json!({ "type": "ping" })).is_err() {
+            return;
+        }
+    }
 }
 
 /// Checks whether CLI args indicate Chrome or Firefox invoked this process as a Native Messaging host.
@@ -215,9 +237,47 @@ fn post_enqueue(ep: &EndpointInfo, payload: &EnqueueRequest) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{self, Read};
+    use std::io::{self, Read, Write};
+    use std::sync::Mutex;
+    use std::time::Duration;
 
-    use super::{HostCommand, replied_ok};
+    use super::{HostCommand, ping_until_closed, read_frame, replied_ok};
+
+    /// Takes `writes_left` writes, then fails like a pipe whose reader went away.
+    struct Closing {
+        written: Vec<u8>,
+        writes_left: usize,
+    }
+
+    impl Write for Closing {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.writes_left == 0 {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.writes_left -= 1;
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_host_pings_until_the_browser_closes_its_pipe() {
+        // Each frame is two writes: its length, then its JSON.
+        let out = Mutex::new(Closing {
+            written: Vec::new(),
+            writes_left: 4,
+        });
+        ping_until_closed(&out, Duration::from_millis(1));
+        let written = out.into_inner().unwrap().written;
+        let mut frames = written.as_slice();
+        let pings = std::iter::from_fn(|| read_frame(&mut frames).unwrap()).collect::<Vec<_>>();
+        let ping = serde_json::json!({ "type": "ping" });
+        assert_eq!(pings, [ping.clone(), ping]);
+    }
 
     /// Hands out one byte per read, the way a reply can trickle in over a socket.
     struct Trickle<'a>(&'a [u8]);

@@ -48,7 +48,7 @@ const platformAdapter = {
 
   scheduleKeepAlive(onWake) {
     if (!extApi.alarms) return;
-    extApi.alarms.create("pastegrab-bridge-wake", { periodInMinutes: 1 });
+    extApi.alarms.create("pastegrab-bridge-wake", { periodInMinutes: 0.5 });
     extApi.alarms.onAlarm.addListener((alarm) => {
       if (alarm && alarm.name === "pastegrab-bridge-wake") {
         onWake();
