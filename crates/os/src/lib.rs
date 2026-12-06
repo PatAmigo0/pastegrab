@@ -42,3 +42,22 @@ pub fn short_path(path: &std::path::Path) -> std::path::PathBuf {
 pub fn harden_dll_search() -> std::io::Result<()> {
     sys::harden_dll_search()
 }
+
+/// Registers the browser bridge's native messaging `host` for this user with every
+/// Chromium-family browser and Firefox; a no-op outside Windows.
+///
+/// # Errors
+///
+/// The first registry write that failed; the other browsers are still registered.
+pub fn register_native_messaging(
+    host: &str,
+    chromium_manifest: &std::path::Path,
+    firefox_manifest: &std::path::Path,
+) -> std::io::Result<()> {
+    sys::register_native_messaging(host, chromium_manifest, firefox_manifest)
+}
+
+/// Removes what [`register_native_messaging`] wrote; missing keys are fine.
+pub fn unregister_native_messaging(host: &str) {
+    sys::unregister_native_messaging(host);
+}

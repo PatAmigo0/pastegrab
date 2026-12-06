@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::{ChildExt, CommandExt};
 use std::path::{Path, PathBuf};
@@ -31,8 +31,9 @@ use windows::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
-    RegOpenKeyExW, RegQueryValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE, REG_DWORD,
+    REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_SUSPENDED, ResumeThread,
@@ -393,6 +394,110 @@ fn default_browser_id() -> Option<&'static str> {
     // SAFETY: `key` was opened above and is closed once here.
     let _ = unsafe { RegCloseKey(key) };
     prog_id.as_deref().and_then(browser_id_from_progid)
+}
+
+#[derive(Clone, Copy)]
+enum HostFamily {
+    Chromium,
+    Firefox,
+}
+
+/// Where each browser looks for this user's native messaging hosts; Opera reads Chrome's key.
+const NATIVE_HOST_KEYS: [(&str, HostFamily); 7] = [
+    (
+        r"Software\Google\Chrome\NativeMessagingHosts",
+        HostFamily::Chromium,
+    ),
+    (
+        r"Software\Microsoft\Edge\NativeMessagingHosts",
+        HostFamily::Chromium,
+    ),
+    (
+        r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts",
+        HostFamily::Chromium,
+    ),
+    (
+        r"Software\Yandex\YandexBrowser\NativeMessagingHosts",
+        HostFamily::Chromium,
+    ),
+    (
+        r"Software\Vivaldi\NativeMessagingHosts",
+        HostFamily::Chromium,
+    ),
+    (
+        r"Software\Chromium\NativeMessagingHosts",
+        HostFamily::Chromium,
+    ),
+    (
+        r"Software\Mozilla\NativeMessagingHosts",
+        HostFamily::Firefox,
+    ),
+];
+
+pub(crate) fn register_native_messaging(
+    host: &str,
+    chromium_manifest: &Path,
+    firefox_manifest: &Path,
+) -> io::Result<()> {
+    let mut first_error = None;
+    for (base, family) in NATIVE_HOST_KEYS {
+        let manifest = match family {
+            HostFamily::Chromium => chromium_manifest,
+            HostFamily::Firefox => firefox_manifest,
+        };
+        if let Err(e) = set_default_value(&format!(r"{base}\{host}"), manifest) {
+            first_error.get_or_insert(e);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+pub(crate) fn unregister_native_messaging(host: &str) {
+    for (base, _) in NATIVE_HOST_KEYS {
+        let subkey = HSTRING::from(format!(r"{base}\{host}"));
+        // SAFETY: `subkey` outlives the call; a missing key only returns an error.
+        let _ = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, &subkey) };
+    }
+}
+
+/// Points the default value of `HKCU\<subkey>` at `path`, writing only when it differs.
+fn set_default_value(subkey: &str, path: &Path) -> io::Result<()> {
+    let subkey = HSTRING::from(subkey);
+    let mut key = HKEY::default();
+    // SAFETY: `key` is closed below; the strings outlive the call.
+    unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            &subkey,
+            Some(0),
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            None,
+            &raw mut key,
+            None,
+        )
+    }
+    .ok()
+    .map_err(io::Error::from)?;
+    let wanted = path.to_string_lossy();
+    let result = if query_string(key, PCWSTR::null()).as_deref() == Some(wanted.as_ref()) {
+        Ok(())
+    } else {
+        let bytes: Vec<u8> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        // SAFETY: `bytes` holds a NUL-terminated UTF-16 string for this call.
+        unsafe { RegSetValueExW(key, PCWSTR::null(), Some(0), REG_SZ, Some(&bytes)) }
+            .ok()
+            .map_err(io::Error::from)
+    };
+    // SAFETY: `key` was created above and is closed once here.
+    let _ = unsafe { RegCloseKey(key) };
+    result
 }
 
 /// Lists deduplicated non-mirroring GPU adapter names from `EnumDisplayDevicesW`.

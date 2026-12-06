@@ -182,3 +182,14 @@ pub(crate) fn detected_browsers() -> Vec<pastegrab_domain::network::DetectedBrow
 pub(crate) const fn gpu_names() -> Vec<String> {
     Vec::new()
 }
+
+#[expect(clippy::unnecessary_wraps, reason = "matches the Windows version")]
+pub(crate) const fn register_native_messaging(
+    _host: &str,
+    _chromium_manifest: &Path,
+    _firefox_manifest: &Path,
+) -> io::Result<()> {
+    Ok(())
+}
+
+pub(crate) const fn unregister_native_messaging(_host: &str) {}
