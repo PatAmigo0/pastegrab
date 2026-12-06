@@ -26,6 +26,11 @@ pub(super) fn set_pairs(url: &mut Url, pairs: &[(String, String)]) {
         url.set_query(None);
     } else {
         url.query_pairs_mut().clear().extend_pairs(pairs);
+        // Trailing `.` in a cleaned query gets stripped as sentence punctuation on re-paste.
+        if let Some(prefix) = url.query().and_then(|q| q.strip_suffix('.')) {
+            let escaped = format!("{prefix}%2E");
+            url.set_query(Some(&escaped));
+        }
     }
 }
 
