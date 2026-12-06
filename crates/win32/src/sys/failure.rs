@@ -53,8 +53,8 @@ pub(super) enum Outcome {
     OpenSettings,
 }
 
-/// Opens the modal failure explanation dialog for `row`. With `browser_ready`, a failure a
-/// browser can get past offers «Скачать через браузер».
+/// Opens the modal failure explanation dialog for `row`. With `offer_browser`, shows
+/// «Скачать через браузер».
 #[expect(clippy::too_many_arguments, reason = "modal dialog dependencies")]
 pub(super) fn open(
     owner: HWND,
@@ -65,7 +65,7 @@ pub(super) fn open(
     row: &Row,
     kind: FailureKind,
     recent_log: &str,
-    browser_ready: bool,
+    offer_browser: bool,
 ) -> Outcome {
     let Some(instance) = module_instance() else {
         return Outcome::Close;
@@ -89,7 +89,7 @@ pub(super) fn open(
         normal,
         bold,
         kind,
-        offer_browser: browser_ready && text::failure_offers_browser(kind),
+        offer_browser,
         countries,
         report,
         copied_label: OnceCell::new(),

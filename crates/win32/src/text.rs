@@ -7,7 +7,7 @@ use pastegrab_app::board::Row;
 use pastegrab_app::ports::{Phase, Progress};
 use pastegrab_app::tutorial::Prompt;
 use pastegrab_domain::job::{FailureKind, JobState};
-use pastegrab_domain::network::{extract_geo_countries, redact_secrets};
+use pastegrab_domain::network::{BridgeMode, extract_geo_countries, redact_secrets};
 use pastegrab_domain::plan::{PlanError, Section, parse_timecode};
 use pastegrab_domain::profile::{Container, ProfileKind};
 use pastegrab_i18n::{Failures, Strings};
@@ -95,7 +95,10 @@ fn running(row: &Row, s: &Strings) -> String {
     let Some(percent) = percent(progress) else {
         return word.into();
     };
-    let mut text = match progress.speed.filter(|_| phase == Phase::Download) {
+    let mut text = match progress
+        .speed
+        .filter(|&speed| phase == Phase::Download && speed > 0)
+    {
         Some(speed) => format!("{word} {percent}%, {}", (s.speed)(speed)),
         None => format!("{word} {percent}%"),
     };
@@ -189,18 +192,21 @@ pub(crate) const fn failure_suggests_settings(kind: FailureKind) -> bool {
 }
 
 /// Whether a browser's VPN or login can get past `kind`, which makes «Скачать через браузер»
-/// worth offering while a browser is connected.
-pub(crate) const fn failure_offers_browser(kind: FailureKind) -> bool {
-    matches!(
-        kind,
-        FailureKind::GeoBlocked
-            | FailureKind::NeedsLogin
-            | FailureKind::BotWall
-            | FailureKind::BotCheck
-            | FailureKind::Network
-            | FailureKind::ProxyError
-            | FailureKind::BridgeUnavailable
-    )
+/// worth offering while a browser is connected and `mode` allows it.
+pub(crate) const fn failure_offers_browser(kind: FailureKind, mode: BridgeMode) -> bool {
+    match mode {
+        BridgeMode::Off => false,
+        BridgeMode::Auto | BridgeMode::Always => matches!(
+            kind,
+            FailureKind::GeoBlocked
+                | FailureKind::NeedsLogin
+                | FailureKind::BotWall
+                | FailureKind::BotCheck
+                | FailureKind::Network
+                | FailureKind::ProxyError
+                | FailureKind::BridgeUnavailable
+        ),
+    }
 }
 
 /// Builds a credential-scrubbed diagnostic report for a failed job.
@@ -339,6 +345,7 @@ mod tests {
     use pastegrab_app::tutorial::STEPS;
     use pastegrab_domain::job::{FailureKind, JobId, JobState};
     use pastegrab_domain::media::FormatId;
+    use pastegrab_domain::network::BridgeMode;
     use pastegrab_domain::plan::{FetchPlan, PlanError};
     use pastegrab_domain::profile::ProfileKind;
     use pastegrab_i18n::RU;
@@ -388,12 +395,23 @@ mod tests {
             },
         ));
         assert_eq!(state(&fetching, &RU), "Загрузка 45%, 2,1 МБ/с · 0:40");
+        // Between two HLS segments yt-dlp reports no speed, which isn't a stall.
+        fetching.progress = Some((
+            Phase::Download,
+            Progress {
+                done: 450,
+                total: Some(1000),
+                speed: Some(0),
+                eta: None,
+            },
+        ));
+        assert_eq!(state(&fetching, &RU), "Загрузка 45%");
         assert_eq!(state(&row(JobState::Converting), &RU), "Конвертация");
         let geo = row(JobState::Failed(FailureKind::GeoBlocked));
         assert_eq!(state(&geo, &RU), "Видео закрыто для вашей страны");
         assert_eq!(
             state_subline(&geo, &RU).as_deref(),
-            Some("Включите VPN или прокси и повторите")
+            Some("Повторите через браузер с VPN")
         );
         let lost = row(JobState::Failed(FailureKind::BridgeUnavailable));
         assert_eq!(state(&lost, &RU), "Нет связи с браузером");
@@ -408,10 +426,24 @@ mod tests {
         for kind in [
             FailureKind::GeoBlocked,
             FailureKind::NeedsLogin,
+            FailureKind::BotWall,
             FailureKind::BotCheck,
+            FailureKind::Network,
+            FailureKind::ProxyError,
             FailureKind::BridgeUnavailable,
         ] {
-            assert!(failure_offers_browser(kind), "{kind:?}");
+            assert!(
+                failure_offers_browser(kind, BridgeMode::Auto),
+                "{kind:?} in Auto"
+            );
+            assert!(
+                failure_offers_browser(kind, BridgeMode::Always),
+                "{kind:?} in Always"
+            );
+            assert!(
+                !failure_offers_browser(kind, BridgeMode::Off),
+                "{kind:?} in Off"
+            );
         }
         for kind in [
             FailureKind::DrmProtected,
@@ -419,7 +451,7 @@ mod tests {
             FailureKind::NoFormat,
             FailureKind::Unsupported,
         ] {
-            assert!(!failure_offers_browser(kind), "{kind:?}");
+            assert!(!failure_offers_browser(kind, BridgeMode::Auto), "{kind:?}");
         }
     }
 

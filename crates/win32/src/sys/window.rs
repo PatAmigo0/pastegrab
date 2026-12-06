@@ -929,7 +929,8 @@ impl Ui {
             return;
         };
         let recent = (self.recent_log)(80);
-        let browser_ready = self.network.has_connected_browser();
+        let offer_browser = self.network.has_connected_browser()
+            && text::failure_offers_browser(kind, self.network.config().bridge);
         match failure::open(
             hwnd,
             self.dpi.get(),
@@ -939,7 +940,7 @@ impl Ui {
             &row,
             kind,
             &recent,
-            browser_ready,
+            offer_browser,
         ) {
             failure::Outcome::Close => {}
             failure::Outcome::Retry => {
