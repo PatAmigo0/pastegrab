@@ -339,7 +339,7 @@ Failure kinds. The patterns sit in one table in `ytdlp`, tested against recorded
 | Kind | Recognized by | Automatic action | Shown to the person |
 |---|---|---|---|
 | `EngineOutdated` | `Unable to extract`, `Signature extraction failed`, solver errors recorded in M0 | Update yt-dlp, retry once | The site changed; updating and retrying |
-| `BotWall` | `Cloudflare anti-bot challenge`, HTTP 403 from a site known to sit behind Akamai or Cloudflare | Retry once with `--impersonate chrome`, or `--extractor-args generic:impersonate` for the generic extractor | Nothing |
+| `BotWall` | `Cloudflare anti-bot challenge`, HTTP 403 from a site known to sit behind Akamai or Cloudflare | Retry once through a connected browser in «Когда сайт не пускает»; without one, retry once with `--impersonate chrome`, or `--extractor-args generic:impersonate` for the generic extractor | Nothing |
 | `BotCheck` | `not a bot`, HTTP 429 | Pause that site's jobs | Suggests browser login |
 | `NeedsLogin` | `Private video`, `Sign in to confirm your age` | None | Needs an account, and where to turn on browser login |
 | `Unavailable` | `Video unavailable`, `available in your country` | None | Removed, or blocked in this country |
@@ -371,12 +371,14 @@ Failure kinds. The patterns sit in one table in `ytdlp`, tested against recorded
 - At startup `pastegrab-app` opens the bridge on `127.0.0.1` at a random port with a fresh 256-bit token and writes both to `<data>\bridge\endpoint.json`. A request needs the token, compared in constant time, and one with an `http` or `https` `Origin` is refused, which keeps web pages out. Relayed URLs must be public `http` or `https`; loopback, `localhost` and link-local hosts are refused. The token never goes into a log.
 - The extension finds the bridge through native messaging. Startup registers `io.pastegrab.bridge` under `HKCU\Software\<browser>\NativeMessagingHosts` for Chrome, Edge, Brave, Yandex Browser, Vivaldi, Chromium and Firefox; Opera reads Chrome's key. The browser starts `pastegrab-app.exe` as the host, which starts pastegrab if it isn't running, reads the endpoint file and passes the port and token to the extension.
 - The extension long-polls `/peer/next` for work, runs each request as a `fetch()` with the browser's cookies, and posts the status, headers and body back to `/peer/head`, `/peer/chunk` and `/peer/end`. The bytes travel over plain HTTP to localhost, out of reach of native messaging's 1 MiB message cap. A `410` on a chunk means yt-dlp gave up, and the extension aborts that fetch. A browser silent for 45 s counts as gone, and its queued fetches fail at once.
+- A page the site refuses to a fetch, a GET answered with a 403 HTML page, is read from a tab instead: one already showing it, or a muted background tab the extension opens and closes. olympics.com's CDN refuses the extension's fetch of every HTML page while the same page opens in a tab; its token API and video segments pass as fetches.
+- Chrome 109 stops an extension's worker after 30 s without extension events, and the worker's own fetches don't count. The native host pings the extension every 20 s while the browser keeps it open, and an alarm every 30 s wakes a worker that stopped anyway.
 - yt-dlp loads `pastegrab_bridge.py` from `<data>\bridge\plugins`, a request handler that sends each request to `/fetch` and hands yt-dlp the relayed answer. Browser runs also get `--downloader native`, and `--proxy` and `http_proxy` point at the bridge: a request that skips the plugin, ffmpeg's included, meets a 401 instead of going out over his own connection.
 - On a browser route, sections are cut locally after the download instead of by ffmpeg over the network.
 
 | «Через браузер» | What happens |
 |---|---|
-| «Когда сайт не пускает» (Auto, the default) | Direct first. After `GeoBlocked`, `NeedsLogin`, `BotCheck`, or `BotWall` with impersonation, the job retries once through a connected browser. |
+| «Когда сайт не пускает» (Auto, the default) | Direct first. After `GeoBlocked`, `NeedsLogin`, `BotCheck` or `BotWall`, the job retries once through a connected browser. |
 | «Всегда» (Always) | Every probe and download goes through the browser. With no browser connected the job fails with `BridgeUnavailable` and never falls back to his own address. |
 | «Никогда» (Off) | Nothing goes through a browser. |
 
@@ -662,7 +664,7 @@ URL protocol and bookmarklet, drag from the browser, live recording, GIF export,
 | olympics.com refuses yt-dlp from a home connection too | His main source would need another route. The Olympics YouTube channel carries much of the same footage, and pastegrab handles YouTube. |
 | A fragment from a site that needs impersonation fails, because ffmpeg downloads sections | The job falls back to the whole stream and cuts it locally, as section 6 says. |
 | Someone extracts the bot token | Spam and bot renames in your chat, and old reports as ciphertext. Revoke it in BotFather and ship a new one in the next release. |
-| Chrome stops the extension's service worker or its native host while idle | The extension keeps a native messaging port open and long-polls the bridge. A browser silent for 45 s drops out of «На связи», and its running fetches fail instead of hanging. The lab checks Chrome 109 and Edge 109 before the release. |
+| Chrome stops the extension's worker while idle | Section 7's pings and alarm keep it running. The lab checks Chrome 109 and Edge 109 before the release. |
 | He has never used developer mode | pastegrab shows the three steps when it saves the folder, and someone walks him through them once. An unlisted Chrome Web Store listing would let pastegrab register the extension, and Chrome would ask him to turn it on. |
 | Unsigned exe | SmartScreen asks once. |
 | Site terms | Personal use only. DRM stays off the table. |
