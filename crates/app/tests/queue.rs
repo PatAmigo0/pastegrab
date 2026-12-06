@@ -581,6 +581,31 @@ fn auto_mode_without_a_browser_shows_the_block() {
 }
 
 #[test]
+fn a_site_that_stays_unreachable_goes_to_a_connected_browser_after_the_retries() {
+    let mut q = queue();
+    q.handle(Input::BridgeStatus(true));
+    q.handle(paste("https://olympics.com/ru/video/some-race"));
+    for _ in 0..2 {
+        let fx = q.handle(Input::Done(JobId(1), failed(FailureKind::Network)));
+        assert_eq!(probe_route(&fx), Some(DownloadRoute::Direct));
+    }
+    let fx = q.handle(Input::Done(JobId(1), failed(FailureKind::Network)));
+    assert_eq!(probe_route(&fx), Some(DownloadRoute::Browser(None)));
+}
+
+#[test]
+fn without_a_browser_an_unreachable_site_fails_after_the_retries() {
+    let mut q = queue();
+    q.handle(paste("https://olympics.com/ru/video/some-race"));
+    for _ in 0..2 {
+        q.handle(Input::Done(JobId(1), failed(FailureKind::Network)));
+    }
+    let fx = q.handle(Input::Done(JobId(1), failed(FailureKind::Network)));
+    assert_eq!(started(&fx), []);
+    assert_eq!(q.states()[0].1, JobState::Failed(FailureKind::Network));
+}
+
+#[test]
 fn a_bot_wall_goes_straight_to_a_connected_browser() {
     let mut q = queue();
     q.handle(Input::BridgeStatus(true));
@@ -622,6 +647,39 @@ fn always_mode_takes_every_step_through_a_browser_and_cuts_the_fragment_locally(
 }
 
 #[test]
+fn a_browser_leaving_mid_download_stops_the_download_and_fails_it() {
+    let mut q = queue_in(BridgeMode::Always);
+    q.handle(Input::BridgeStatus(true));
+    q.handle(paste("https://olympics.com/ru/video/some-race"));
+    let fx = q.handle(Input::Done(JobId(1), Outcome::Probed(Ok(resolved("Race")))));
+    assert!(fetch_task(&fx).is_some());
+
+    let fx = q.handle(Input::BridgeStatus(false));
+    assert!(fx.contains(&Effect::Stop(JobId(1))));
+    assert_eq!(
+        q.states()[0].1,
+        JobState::Failed(FailureKind::BridgeUnavailable)
+    );
+    let killed = Failure::new(FailureKind::Network, "the worker was stopped");
+    q.handle(Input::Done(JobId(1), Outcome::Fetched(Err(killed))));
+    assert_eq!(
+        q.states()[0].1,
+        JobState::Failed(FailureKind::BridgeUnavailable)
+    );
+}
+
+#[test]
+fn a_direct_download_keeps_going_when_the_browser_leaves() {
+    let mut q = queue();
+    q.handle(Input::BridgeStatus(true));
+    q.handle(paste("https://olympics.com/ru/video/some-race"));
+    q.handle(Input::Done(JobId(1), Outcome::Probed(Ok(resolved("Race")))));
+    let fx = q.handle(Input::BridgeStatus(false));
+    assert!(!fx.contains(&Effect::Stop(JobId(1))));
+    assert_eq!(q.states()[0].1, JobState::Fetching);
+}
+
+#[test]
 fn always_mode_keeps_the_toolbar_browser_and_never_falls_back_to_direct() {
     let mut q = queue_in(BridgeMode::Always);
     let fx = q.handle(toolbar(
@@ -643,6 +701,18 @@ fn always_mode_keeps_the_toolbar_browser_and_never_falls_back_to_direct() {
         probe_route(&fx),
         Some(DownloadRoute::Browser(Some("p1".into())))
     );
+}
+
+#[test]
+fn always_mode_does_not_retry_a_bot_wall_with_impersonation() {
+    let mut q = queue_in(BridgeMode::Always);
+    q.handle(Input::BridgeStatus(true));
+    let fx = q.handle(paste("https://olympics.com/ru/video/some-race"));
+    assert_eq!(probe_route(&fx), Some(DownloadRoute::Browser(None)));
+
+    let fx = q.handle(Input::Done(JobId(1), failed(FailureKind::BotWall)));
+    assert_eq!(started(&fx), []);
+    assert_eq!(q.states()[0].1, JobState::Failed(FailureKind::BotWall));
 }
 
 #[test]

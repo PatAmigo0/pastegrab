@@ -341,7 +341,7 @@ impl Queue {
             Input::RetryViaBrowser(id) => {
                 self.retry_job(id, Some(DownloadRoute::Browser(None)), &mut fx);
             }
-            Input::BridgeStatus(connected) => self.bridge_connected = connected,
+            Input::BridgeStatus(connected) => self.bridge_changed(connected, &mut fx),
             Input::Start(id) => {
                 if let Some(job) = self.job(id) {
                     job.held = false;
@@ -498,6 +498,34 @@ impl Queue {
         }
     }
 
+    /// Once the last browser leaves, steps that run through one can't finish; they stop and fail
+    /// at once instead of waiting out yt-dlp's retries.
+    fn bridge_changed(&mut self, connected: bool, fx: &mut Vec<Effect>) {
+        self.bridge_connected = connected;
+        if connected {
+            return;
+        }
+        let mode = self.settings.bridge;
+        let stranded: Vec<JobId> = self
+            .jobs
+            .iter()
+            .filter(|job| {
+                matches!(job.state.running(), Some(Step::Probe | Step::Fetch))
+                    && effective_route(mode, &job.route).is_browser()
+            })
+            .map(|job| job.id)
+            .collect();
+        for id in stranded {
+            fx.push(Effect::Stop(id));
+            self.apply(id, JobEvent::Fail(FailureKind::BridgeUnavailable), fx);
+            let failure = Failure::new(
+                FailureKind::BridgeUnavailable,
+                "the browser extension disconnected",
+            );
+            fx.push(Effect::Show(ViewUpdate::Failed { id, failure }));
+        }
+    }
+
     fn clean_job(&mut self, id: JobId, fx: &mut Vec<Effect>) {
         let data = self.settings.data.clone();
         let Some(job) = self.job(id) else {
@@ -626,7 +654,9 @@ impl Queue {
                     job.route = DownloadRoute::Browser(None);
                     true
                 }
-                FailureKind::BotWall if !job.impersonate && !job.route.is_browser() => {
+                FailureKind::BotWall
+                    if !job.impersonate && !effective_route(mode, &job.route).is_browser() =>
+                {
                     job.impersonate = true;
                     true
                 }
@@ -917,12 +947,15 @@ fn cuts_remotely(job: &Job, mode: BridgeMode) -> bool {
 /// «Авто» tries a connected browser once when the site blocks the country, wants an account or
 /// a human, or refuses yt-dlp's client; impersonation is the next try only without a browser.
 fn falls_back_to_browser(kind: FailureKind, job: &Job, mode: BridgeMode, connected: bool) -> bool {
-    let blocked = matches!(
-        kind,
+    let blocked = match kind {
         FailureKind::GeoBlocked
-            | FailureKind::NeedsLogin
-            | FailureKind::BotCheck
-            | FailureKind::BotWall
-    );
+        | FailureKind::NeedsLogin
+        | FailureKind::BotCheck
+        | FailureKind::BotWall => true,
+        // A site the provider blocks fails like a dead network, so the browser's VPN gets its turn
+        // once the plain retries are spent.
+        FailureKind::Network => job.retries >= MAX_RETRIES,
+        _ => false,
+    };
     blocked && mode == BridgeMode::Auto && connected && !job.route.is_browser()
 }
