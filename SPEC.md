@@ -11,6 +11,7 @@
 | Site support | yt-dlp as a child process | 1,755 extractors in 2026.10.26 and frequent releases that track YouTube's changes. Rust extractors would mean owning that churn forever. |
 | yt-dlp's runtime | python-build-standalone 3.11, pruned and shipped with pastegrab, under yt-dlp's 3 MB pure-Python release | yt-dlp's own Windows builds need Windows 10 since 2026.10.26. Windows 8.0 runs Python up to 3.11, and current yt-dlp needs 3.11 or newer. |
 | Direct media links | Downloaded in-process | A plain `.mp4` URL needs no Python start. |
+| Blocked sites and logins | His browser fetches for yt-dlp, through a loopback bridge and a WebExtension | His VPN runs as a browser extension and changes nothing outside the browser. A fetch made inside the browser goes through whatever VPN or proxy extension and logins that browser has. |
 | Merging and conversion | ffmpeg as a child process: gyan.dev's 8.1.1 essentials build | The exact build ProSportsAnalyzer 1.8 already runs on his PC. gyan lists Windows 10 as its floor, which the lab checks on 8.0 and 8.1. |
 | YouTube's JavaScript challenge | Bellard's QuickJS 2026-06-04, built with mingw-w64 | Since 2025.11.12 yt-dlp needs a JS runtime for YouTube. Deno and Node embed V8, and current Node refuses to start below Windows 10. In the lab QuickJS solved the challenge in 4.3 s, QuickJS-NG in 5.2 s. |
 | UI | Native Win32 through the `windows` crate | No GPU or WebView dependency, native look and screen reader support, a few MB of memory. WebView2 stopped at version 109 on 8.1, which rules out Tauri. |
@@ -74,6 +75,8 @@ pastegrab/
     ytdlp/    Resolver and Fetcher over yt-dlp, its fixed flags, its error table
     ffmpeg/   Transcoder and MediaProbe over ffmpeg and ffprobe
     http/     HttpClient over ureq, direct-file Fetcher, tool downloads
+    bridge/   loopback relay to a browser extension, its native messaging host and yt-dlp
+              plugin, and the extension files written out at startup
     os/       ProcessRunner, SystemInfo, known folders, file logger
     store/    settings and queue as JSON
     win32/    View over Win32, with taskbar progress and sleep prevention while work runs
@@ -89,6 +92,7 @@ pastegrab/
     launcher/    pastegrab.exe, which starts the installed version
     pgcli/       CLI composition root
     setup/       pastegrab-setup.exe
+  extension/     the WebExtension: a shared core with Chromium MV3 and Firefox adapters
   lab/           test VMs: libvirt XML, unattend files, the M0 harness, the API probe
   tools/build/   podman images for the Windows toolchain and QuickJS
   xtask/         import check, sidecar packaging
@@ -118,8 +122,8 @@ pastegrab/
 
 | Port | Methods | Adapters | Second implementation |
 |---|---|---|---|
-| `Resolver` | `accepts`, `resolve` | yt-dlp, direct HTTP | fixture replay |
-| `Fetcher` | `accepts`, `fetch` | yt-dlp, direct HTTP | fixture replay |
+| `Resolver` | `accepts`, `resolve`, `supports_route` | yt-dlp, direct HTTP | fixture replay |
+| `Fetcher` | `accepts`, `fetch`, `supports_route` | yt-dlp, direct HTTP | fixture replay |
 | `Transcoder` | `caps`, `transcode` | ffmpeg | recorder |
 | `MediaProbe` | `probe` | ffprobe | fixture replay |
 | `ProcessRunner` | `spawn` | Job Objects on Windows, process groups on Linux | scripted transcripts |
@@ -360,6 +364,26 @@ Failure kinds. The patterns sit in one table in `ytdlp`, tested against recorded
 - Reserves the expected size up front through `FileAllocationInfo` when the server reports it, which keeps the file in fewer fragments on an HDD.
 - Socket read timeouts; the cancel flag is checked between chunks.
 
+### Browser bridge
+
+**A site that blocks his address or wants his login can download through his browser, which already runs his VPN extension and keeps his sessions.** yt-dlp still extracts; only its HTTP requests go through the browser.
+
+- At startup `pastegrab-app` opens the bridge on `127.0.0.1` at a random port with a fresh 256-bit token and writes both to `<data>\bridge\endpoint.json`. A request needs the token, compared in constant time, and one with an `http` or `https` `Origin` is refused, which keeps web pages out. Relayed URLs must be public `http` or `https`; loopback, `localhost` and link-local hosts are refused. The token never goes into a log.
+- The extension finds the bridge through native messaging. Startup registers `io.pastegrab.bridge` under `HKCU\Software\<browser>\NativeMessagingHosts` for Chrome, Edge, Brave, Yandex Browser, Vivaldi, Chromium and Firefox; Opera reads Chrome's key. The browser starts `pastegrab-app.exe` as the host, which starts pastegrab if it isn't running, reads the endpoint file and passes the port and token to the extension.
+- The extension long-polls `/peer/next` for work, runs each request as a `fetch()` with the browser's cookies, and posts the status, headers and body back to `/peer/head`, `/peer/chunk` and `/peer/end`. The bytes travel over plain HTTP to localhost, out of reach of native messaging's 1 MiB message cap. A `410` on a chunk means yt-dlp gave up, and the extension aborts that fetch. A browser silent for 45 s counts as gone, and its queued fetches fail at once.
+- yt-dlp loads `pastegrab_bridge.py` from `<data>\bridge\plugins`, a request handler that sends each request to `/fetch` and hands yt-dlp the relayed answer. Browser runs also get `--downloader native`, and `--proxy` and `http_proxy` point at the bridge: a request that skips the plugin, ffmpeg's included, meets a 401 instead of going out over his own connection.
+- On a browser route, sections are cut locally after the download instead of by ffmpeg over the network.
+
+| «Через браузер» | What happens |
+|---|---|
+| «Когда сайт не пускает» (Auto, the default) | Direct first. After `GeoBlocked`, `NeedsLogin`, `BotCheck`, or `BotWall` with impersonation, the job retries once through a connected browser. |
+| «Всегда» (Always) | Every probe and download goes through the browser. With no browser connected the job fails with `BridgeUnavailable` and never falls back to his own address. |
+| «Никогда» (Off) | Nothing goes through a browser. |
+
+A plain «Повторить» goes back to the route the paste asked for, and «Скачать через браузер» in the failure dialog forces the browser. The extension's toolbar button sends the open tab's address to pastegrab, and that job stays with that browser.
+
+**The extension loads unpacked for now.** Startup writes it to `<data>\bridge\extension\chromium` and `firefox`, and «Открыть папку расширения» in Settings opens `<data>\bridge\extension`. In Chrome he turns on developer mode on `chrome://extensions` and loads the `chromium` folder with «Загрузить распакованное расширение». Its manifest carries a fixed public key, which keeps the extension ID that the host manifest allows the same on every PC. Chrome on Windows lets a program register only Web Store extensions; the one-click «Включить» prompt waits for a store listing. Release Firefox keeps an unsigned extension only until it restarts.
+
 ### ffmpeg
 
 - `ffmpeg.exe` and `ffprobe.exe` come from gyan.dev's essentials build, pinned at 8.1.1, as section 10 describes.
@@ -442,6 +466,8 @@ The steps are data in `app`, each a target control and a message key. The presen
 
 Chrome 109, the last version for Windows 8, encrypts cookies with DPAPI, which yt-dlp reads. If Chrome holds its cookie file open, the message asks him to close Chrome and press «Повторить». yt-dlp has no Yandex Browser option, and whether its Chromium profile reads as `chromium` gets tested in M3.
 
+The browser bridge in section 7 reaches the same sites through the browser itself, with no cookie file to read.
+
 ## 9. Files and updates
 
 ```
@@ -457,6 +483,7 @@ Chrome 109, the last version for Windows 8, encrypts cookies with DPAPI, which y
   cache\yt-dlp\             yt-dlp's player and signature cache
   jobs\<id>\                probe output; deleted on success, swept after 7 days
   tmp\                      TEMP for the sidecars
+  bridge\                   endpoint.json, host manifests, the yt-dlp plugin and the unpacked extension
   tools\state.json          active version of each tool
   tools\python\<version>\   tools\yt-dlp\<version>\   tools\ffmpeg\<version>\   tools\qjs\<version>\
 ```
@@ -519,6 +546,7 @@ The installer settles the machine check, the tuned defaults, the prerequisites, 
 - `ScriptedRunner` replays recorded yt-dlp and ffmpeg transcripts, failures included, and adapter tests assert the emitted events and failure kinds.
 - Each contract suite in `testkit` runs against the adapter and the fake.
 - Live smoke tests are `#[ignore]` and run before each release, one short public video per site in the corpus.
+- `cargo test -p pastegrab-bridge --test ytdlp -- --ignored` runs real yt-dlp through the bridge, with a thread in the extension's place. Its media server listens on a LAN address, because the bridge refuses loopback targets; `PASTEGRAB_YTDLP` names the yt-dlp to run.
 - The corpus starts with the one olympics.com link you have and the `_TESTS` URLs that yt-dlp keeps in each extractor for olympics.com, YouTube, archive.org, VK, OK.ru, Rutube, Dailymotion and smotrim. Links from his reports join it as they arrive.
 - Before each release the lab VM checklist runs: install with `pastegrab-setup.exe`, read its report, paste the corpus, kill pastegrab mid-download and confirm Task Manager shows no orphans, pull the network, fill the disk, check a Russian locale with an emoji title.
 - A new Python, yt-dlp, QuickJS or ffmpeg version goes through `lab/m0` on both VMs before it ships, and a new Rust toolchain date goes through `lab/probe`.
@@ -634,6 +662,8 @@ URL protocol and bookmarklet, drag from the browser, live recording, GIF export,
 | olympics.com refuses yt-dlp from a home connection too | His main source would need another route. The Olympics YouTube channel carries much of the same footage, and pastegrab handles YouTube. |
 | A fragment from a site that needs impersonation fails, because ffmpeg downloads sections | The job falls back to the whole stream and cuts it locally, as section 6 says. |
 | Someone extracts the bot token | Spam and bot renames in your chat, and old reports as ciphertext. Revoke it in BotFather and ship a new one in the next release. |
+| Chrome stops the extension's service worker or its native host while idle | The extension keeps a native messaging port open and long-polls the bridge. A browser silent for 45 s drops out of «На связи», and its running fetches fail instead of hanging. The lab checks Chrome 109 and Edge 109 before the release. |
+| He has never used developer mode | Someone walks him through loading the folder once. An unlisted Chrome Web Store listing would let pastegrab register the extension, and Chrome would ask him to turn it on. |
 | Unsigned exe | SmartScreen asks once. |
 | Site terms | Personal use only. DRM stays off the table. |
 
