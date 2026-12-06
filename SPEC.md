@@ -382,7 +382,7 @@ Failure kinds. The patterns sit in one table in `ytdlp`, tested against recorded
 
 A plain «Повторить» goes back to the route the paste asked for, and «Скачать через браузер» in the failure dialog forces the browser. The extension's toolbar button sends the open tab's address to pastegrab, and that job stays with that browser.
 
-**The extension loads unpacked for now.** Startup writes it to `<data>\bridge\extension\chromium` and `firefox`, and «Открыть папку расширения» in Settings opens `<data>\bridge\extension`. In Chrome he turns on developer mode on `chrome://extensions` and loads the `chromium` folder with «Загрузить распакованное расширение». Its manifest carries a fixed public key, which keeps the extension ID that the host manifest allows the same on every PC. Chrome on Windows lets a program register only Web Store extensions; the one-click «Включить» prompt waits for a store listing. Release Firefox keeps an unsigned extension only until it restarts.
+**The extension loads unpacked for now.** «Меню ▾» → «Расширение для браузера», and the same button in Settings, writes it to `<Downloads>\Расширение pastegrab`, shows the three steps for the browser and then the folder in Explorer. A browser loads an unpacked extension from its folder at every start, and each pastegrab start rewrites the files that changed while that folder exists. In Chrome he turns on developer mode on `chrome://extensions` and loads the folder with «Загрузить распакованное расширение». Its manifest carries a fixed public key, which keeps the extension ID that the host manifest allows the same on every PC. Startup also writes `<data>\bridge\extension\chromium` and `firefox`. Chrome on Windows lets a program register only Web Store extensions; the one-click «Включить» prompt waits for a store listing. Release Firefox keeps an unsigned extension only until it restarts.
 
 ### ffmpeg
 
@@ -404,7 +404,7 @@ A plain «Повторить» goes back to the route the paste asked for, and �
 
 ```
 ┌ pastegrab ────────────────────────────────────────────────────────┐
-│ [ Вставьте ссылку (Ctrl+V)                                 ] [OK] │
+│ [ Вставьте ссылку (Ctrl+V)                    ] [OK] [Меню ▾] [?] │
 │ ┌───────┐ Название видео                                          │
 │ │ превью│ youtube.com · 2:41:04 · около 1,8 ГБ                    │
 │ └───────┘ [Для анализа ▾] [Авто: 720p ▾]               [Скачать]  │
@@ -663,7 +663,7 @@ URL protocol and bookmarklet, drag from the browser, live recording, GIF export,
 | A fragment from a site that needs impersonation fails, because ffmpeg downloads sections | The job falls back to the whole stream and cuts it locally, as section 6 says. |
 | Someone extracts the bot token | Spam and bot renames in your chat, and old reports as ciphertext. Revoke it in BotFather and ship a new one in the next release. |
 | Chrome stops the extension's service worker or its native host while idle | The extension keeps a native messaging port open and long-polls the bridge. A browser silent for 45 s drops out of «На связи», and its running fetches fail instead of hanging. The lab checks Chrome 109 and Edge 109 before the release. |
-| He has never used developer mode | Someone walks him through loading the folder once. An unlisted Chrome Web Store listing would let pastegrab register the extension, and Chrome would ask him to turn it on. |
+| He has never used developer mode | pastegrab shows the three steps when it saves the folder, and someone walks him through them once. An unlisted Chrome Web Store listing would let pastegrab register the extension, and Chrome would ask him to turn it on. |
 | Unsigned exe | SmartScreen asks once. |
 | Site terms | Personal use only. DRM stays off the table. |
 
