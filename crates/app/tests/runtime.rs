@@ -8,15 +8,17 @@ use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use pastegrab_app::network::SharedNetwork;
 use pastegrab_app::ports::{
     FetchRequest, Fetcher, Files, ProgressSink, Resolved, Source, ViewUpdate,
 };
-use pastegrab_app::queue::{Input, Paste, Queue, Settings};
+use pastegrab_app::queue::{Input, Paste, Queue, Settings, UpdatePrefs};
 use pastegrab_app::runtime;
 use pastegrab_app::steps::Ports;
 use pastegrab_app::{Cancel, Failure};
 use pastegrab_domain::job::{FailureKind, JobId, JobState, Permits};
 use pastegrab_domain::media::FileProbe;
+use pastegrab_domain::network::{BrowserChoice, ProxyMode};
 use pastegrab_domain::plan::Machine;
 use pastegrab_domain::profile::{HeightCap, ProfileKind};
 use pastegrab_testkit::{
@@ -50,6 +52,7 @@ fn run(text: &str, probe: FileProbe, fetch_failures: Vec<Result<(), Failure>>) -
         transcoder: Box::new(FakeTranscoder::new(files.clone())),
         files: Box::new(files.clone()),
         settings: None,
+        network: SharedNetwork::default(),
     };
     let queue = Queue::new(Settings {
         profile: ProfileKind::Video,
@@ -62,6 +65,11 @@ fn run(text: &str, probe: FileProbe, fetch_failures: Vec<Result<(), Failure>>) -
         close_to_tray: false,
         height_cap: HeightCap::Screen,
         downloads_override: None,
+        proxy: ProxyMode::System,
+        browser: BrowserChoice::None,
+        updates: UpdatePrefs::default(),
+        telemetry: true,
+        last_version: None,
     });
     let view = Arc::new(RecordingView::default());
     let (handle, thread) = runtime::start(queue, Arc::new(ports), view.clone(), true);
@@ -186,6 +194,7 @@ fn cancelling_a_running_fetch_cleans_working_folders_after_worker_exits() {
         transcoder: Box::new(FakeTranscoder::new(files.clone())),
         files: Box::new(files.clone()),
         settings: None,
+        network: SharedNetwork::default(),
     };
     let queue = Queue::new(Settings {
         profile: ProfileKind::Video,
@@ -198,6 +207,11 @@ fn cancelling_a_running_fetch_cleans_working_folders_after_worker_exits() {
         close_to_tray: false,
         height_cap: HeightCap::Screen,
         downloads_override: None,
+        proxy: ProxyMode::System,
+        browser: BrowserChoice::None,
+        updates: UpdatePrefs::default(),
+        telemetry: true,
+        last_version: None,
     });
     let view = Arc::new(RecordingView::default());
     let (handle, thread) = runtime::start(queue, Arc::new(ports), view, true);
@@ -240,6 +254,7 @@ fn cancelling_a_held_job_removes_its_probe_folder_right_away() {
         transcoder: Box::new(FakeTranscoder::new(files.clone())),
         files: Box::new(files.clone()),
         settings: None,
+        network: SharedNetwork::default(),
     };
     let queue = Queue::new(Settings {
         profile: ProfileKind::Video,
@@ -252,6 +267,11 @@ fn cancelling_a_held_job_removes_its_probe_folder_right_away() {
         close_to_tray: false,
         height_cap: HeightCap::Screen,
         downloads_override: None,
+        proxy: ProxyMode::System,
+        browser: BrowserChoice::None,
+        updates: UpdatePrefs::default(),
+        telemetry: true,
+        last_version: None,
     });
     let view = Arc::new(RecordingView::default());
     let (handle, thread) = runtime::start(queue, Arc::new(ports), view.clone(), false);
@@ -306,6 +326,7 @@ fn shutdown_stops_running_fetch_and_cleans_before_exit() {
         transcoder: Box::new(FakeTranscoder::new(files.clone())),
         files: Box::new(files.clone()),
         settings: None,
+        network: SharedNetwork::default(),
     };
     let queue = Queue::new(Settings {
         profile: ProfileKind::Video,
@@ -318,6 +339,11 @@ fn shutdown_stops_running_fetch_and_cleans_before_exit() {
         close_to_tray: false,
         height_cap: HeightCap::Screen,
         downloads_override: None,
+        proxy: ProxyMode::System,
+        browser: BrowserChoice::None,
+        updates: UpdatePrefs::default(),
+        telemetry: true,
+        last_version: None,
     });
     let view = Arc::new(RecordingView::default());
     let (handle, thread) = runtime::start(queue, Arc::new(ports), view, false);

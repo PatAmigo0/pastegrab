@@ -97,10 +97,29 @@ impl Tutorial {
         self.index.is_some()
     }
 
+    /// Whether the active step is the first one.
+    #[must_use]
+    pub const fn is_first(&self) -> bool {
+        matches!(self.index, Some(0))
+    }
+
     /// Whether the active step is the last one.
     #[must_use]
     pub const fn is_last(&self) -> bool {
         matches!(self.index, Some(index) if index + 1 == STEPS.len())
+    }
+
+    /// Moves back one step; returns `true` when the active step changed.
+    pub const fn prev(&mut self) -> bool {
+        let Some(index) = self.index else {
+            return false;
+        };
+        if index > 0 {
+            self.index = Some(index - 1);
+            true
+        } else {
+            false
+        }
     }
 
     /// Advances one step; returns `true` when that finishes the guide.
@@ -163,9 +182,14 @@ mod tests {
         assert!(!guide.skip());
 
         guide.replay();
+        assert!(guide.is_first());
+        assert!(!guide.prev());
         assert_eq!(guide.current().map(|(_, n, _)| n), Some(1));
         assert!(!guide.next());
+        assert!(!guide.is_first());
         assert_eq!(guide.current().map(|(_, n, _)| n), Some(2));
+        assert!(guide.prev());
+        assert_eq!(guide.current().map(|(_, n, _)| n), Some(1));
         assert!(guide.skip());
         assert!(!guide.is_open());
     }

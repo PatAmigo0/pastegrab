@@ -14,6 +14,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use pastegrab_app::network::{EffectiveNetwork, SharedNetwork};
 use pastegrab_app::ports::{
     Exit, FetchRequest, Fetcher, Phase, ProcSpec, ProcessRunner, Progress, ProgressSink, Resolved,
     Resolver, Source,
@@ -21,6 +22,7 @@ use pastegrab_app::ports::{
 use pastegrab_app::{Cancel, Failure};
 use pastegrab_domain::job::{FailureKind, Step};
 use pastegrab_domain::link::{Link, LinkKind};
+use pastegrab_domain::network::redact_secrets;
 
 use progress::{Event, Tally};
 
@@ -80,13 +82,14 @@ struct Inner {
     engine: Engine,
     fixed: Vec<OsString>,
     direct: Option<Arc<dyn Fetcher>>,
+    network: SharedNetwork,
 }
 
 impl YtDlp {
     /// Runs `engine` through `runner`.
     #[must_use]
     pub fn new(runner: Arc<dyn ProcessRunner>, engine: Engine) -> Self {
-        Self::build(runner, engine, None)
+        Self::build(runner, engine, None, SharedNetwork::default())
     }
 
     /// As `new`, and hands a plan of one plain https file to `direct`, which can fetch it over
@@ -97,13 +100,25 @@ impl YtDlp {
         engine: Engine,
         direct: Arc<dyn Fetcher>,
     ) -> Self {
-        Self::build(runner, engine, Some(direct))
+        Self::build(runner, engine, Some(direct), SharedNetwork::default())
+    }
+
+    /// As `with_direct`, reading live proxy and browser cookie settings from `network`.
+    #[must_use]
+    pub fn with_network(
+        runner: Arc<dyn ProcessRunner>,
+        engine: Engine,
+        direct: Option<Arc<dyn Fetcher>>,
+        network: SharedNetwork,
+    ) -> Self {
+        Self::build(runner, engine, direct, network)
     }
 
     fn build(
         runner: Arc<dyn ProcessRunner>,
         engine: Engine,
         direct: Option<Arc<dyn Fetcher>>,
+        network: SharedNetwork,
     ) -> Self {
         let fixed = args::fixed(&engine);
         Self(Arc::new(Inner {
@@ -111,6 +126,7 @@ impl YtDlp {
             engine,
             fixed,
             direct,
+            network,
         }))
     }
 
@@ -123,6 +139,9 @@ impl YtDlp {
         progress: &dyn ProgressSink,
         cancel: &Cancel,
     ) -> Option<Result<PathBuf, Failure>> {
+        if self.0.network.effective().proxy.is_socks() {
+            return None;
+        }
         let direct = self.0.direct.as_ref()?;
         let url = plain::plain_url(request.plan, info_json, impersonate)?;
         let source = Source::Direct { url };
@@ -145,17 +164,26 @@ impl YtDlp {
         cancel: &Cancel,
         mut on_progress: impl FnMut(Event),
     ) -> Result<Run, Failure> {
-        let Inner { engine, fixed, .. } = &*self.0;
-        let mut args =
-            Vec::with_capacity(engine.program_args.len() + fixed.len() + step_args.len());
+        let Inner {
+            engine,
+            fixed,
+            network,
+            ..
+        } = &*self.0;
+        let effective = network.effective();
+        let net_args = args::network(&effective);
+        let mut args = Vec::with_capacity(
+            engine.program_args.len() + fixed.len() + net_args.len() + step_args.len(),
+        );
         args.extend(engine.program_args.iter().cloned());
         args.extend(fixed.iter().cloned());
+        args.extend(net_args);
         args.extend(step_args);
         let spec = ProcSpec {
             program: engine.program.clone(),
             args,
             cwd: Some(cwd.to_owned()),
-            env: engine.env(),
+            env: child_env(engine, &effective),
             low_priority: false,
         };
         let mut lines = self.0.runner.spawn(&spec, cancel)?;
@@ -198,10 +226,32 @@ impl Run {
         let detail = if self.tail.is_empty() {
             format!("yt-dlp exited with {:?}", self.exit.code)
         } else {
-            self.tail.join("\n")
+            redact_secrets(&self.tail.join("\n"))
         };
         Err(Failure::new(kind, detail))
     }
+}
+
+fn child_env(engine: &Engine, net: &EffectiveNetwork) -> Vec<(OsString, OsString)> {
+    let mut env = engine.env();
+    if net.proxy.is_direct() {
+        for name in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            env.push((name.into(), OsString::new()));
+        }
+    } else if let Some(url) = net.proxy.url().filter(|u| u.is_http()) {
+        // ffmpeg reads `http_proxy` for HLS and section downloads, ignoring Windows registry settings.
+        for name in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"] {
+            env.push((name.into(), url.as_str().into()));
+        }
+    }
+    env
 }
 
 impl Resolver for YtDlp {

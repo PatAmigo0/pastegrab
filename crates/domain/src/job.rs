@@ -26,8 +26,14 @@ pub enum FailureKind {
     BotCheck,
     /// Needs an account.
     NeedsLogin,
-    /// Removed, private or blocked in this country.
+    /// Removed or not found.
     Unavailable,
+    /// Blocked in this country; needs a VPN or proxy.
+    GeoBlocked,
+    /// Protected by DRM and cannot be downloaded.
+    DrmProtected,
+    /// The configured or system proxy refused the connection.
+    ProxyError,
     /// A live stream that hasn't started.
     NotStarted,
     /// No video on the page.

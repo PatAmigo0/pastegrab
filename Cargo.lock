@@ -786,7 +786,7 @@ dependencies = [
 
 [[package]]
 name = "pastegrab-window"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pastegrab-app",
  "pastegrab-deploy",
@@ -795,6 +795,7 @@ dependencies = [
  "pastegrab-http",
  "pastegrab-i18n",
  "pastegrab-os",
+ "pastegrab-secrets",
  "pastegrab-store",
  "pastegrab-update",
  "pastegrab-win32",

@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use pastegrab_domain::network::{BrowserChoice, DetectedBrowser, ProxyMode};
 use pastegrab_domain::profile::HeightCap;
 use pastegrab_i18n::SettingsDialog;
 
@@ -96,6 +97,54 @@ pub fn height_cap_index(cap: HeightCap) -> usize {
 #[must_use]
 pub fn height_cap_at(index: usize) -> HeightCap {
     HEIGHT_CAPS.get(index).copied().unwrap_or(HeightCap::Screen)
+}
+
+/// Dropdown index for [`ProxyMode`]: `0` = System, `1` = Direct, `2` = Manual.
+#[must_use]
+pub const fn proxy_mode_index(mode: &ProxyMode) -> usize {
+    match mode {
+        ProxyMode::System => 0,
+        ProxyMode::Direct => 1,
+        ProxyMode::Manual(_) => 2,
+    }
+}
+
+/// Builds the Settings browser dropdown dynamically from browsers detected on this PC,
+/// returning `(items, selected_index)`.
+#[must_use]
+pub fn browser_options(
+    detected: &[DetectedBrowser],
+    current: &BrowserChoice,
+    s: &SettingsDialog,
+) -> (Vec<(String, BrowserChoice)>, usize) {
+    let mut items = vec![(s.browser_none.to_owned(), BrowserChoice::None)];
+    if let Some(primary) = detected
+        .iter()
+        .find(|b| b.is_default)
+        .or_else(|| detected.first())
+    {
+        items.push(((s.browser_auto_named)(&primary.label), BrowserChoice::Auto));
+    } else if matches!(current, BrowserChoice::Auto) {
+        items.push((s.browser_auto.to_owned(), BrowserChoice::Auto));
+    }
+    for browser in detected {
+        let label = if browser.is_default {
+            (s.browser_default_tag)(&browser.label)
+        } else {
+            browser.label.clone()
+        };
+        items.push((label, BrowserChoice::Id(browser.id.clone())));
+    }
+    if let BrowserChoice::Id(id) = current
+        && !detected.iter().any(|b| b.id == *id)
+    {
+        items.push((id.clone(), BrowserChoice::Id(id.clone())));
+    }
+    let selected = items
+        .iter()
+        .position(|(_, choice)| choice == current)
+        .unwrap_or(0);
+    (items, selected)
 }
 
 /// Formats local calendar parts as `DD.MM.YYYY в HH:MM`.

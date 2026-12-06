@@ -1,4 +1,4 @@
-//! Layout and hit-testing for the job list's state column, shared by painting and click handling.
+//! Layout and hit-testing for the two-line job list cells, shared by painting and click handling.
 
 use pastegrab_app::board::Row;
 use pastegrab_domain::job::JobState;
@@ -23,104 +23,229 @@ pub(crate) const fn scale(value: i32, dpi: i32) -> i32 {
     value * dpi / 96
 }
 
+/// Measured pixel widths of inline row button labels at the active DPI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ButtonWidths {
+    pub(crate) open: i32,
+    pub(crate) folder: i32,
+    pub(crate) retry: i32,
+    pub(crate) why: i32,
+}
+
+impl Default for ButtonWidths {
+    fn default() -> Self {
+        Self {
+            open: 64,
+            folder: 48,
+            retry: 74,
+            why: 62,
+        }
+    }
+}
+
 /// An inline action clicked inside a row's state cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RowAction {
     Cancel,
     Open,
     Folder,
+    Retry,
+    Why,
 }
 
 /// Parts of a cancellable row's state cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CancelLayout {
+    pub(crate) line1: Rect,
+    pub(crate) line2: Rect,
     pub(crate) bar: Option<Rect>,
-    pub(crate) label: Rect,
     pub(crate) cancel: Rect,
 }
 
-/// Parts of a finished row's state cell.
+/// Parts of a row's state cell with two inline buttons on the right.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DoneLayout {
-    pub(crate) label: Rect,
+pub(crate) struct TwoButtonLayout {
+    pub(crate) line1: Rect,
+    pub(crate) line2: Rect,
     pub(crate) buttons: Option<(Rect, Rect)>,
 }
 
-/// Places the optional progress bar, state label and cancel glyph inside `cell`.
-pub(crate) fn cancel_layout(cell: Rect, dpi: i32, has_bar: bool) -> CancelLayout {
-    let pad = scale(6, dpi);
-    let cancel_w = scale(24, dpi);
-    let inset = scale(2, dpi);
-    let cancel = Rect {
-        left: (cell.right - pad - cancel_w).max(cell.left),
-        top: cell.top + inset,
-        right: (cell.right - pad).max(cell.left),
-        bottom: (cell.bottom - inset).max(cell.top + inset),
-    };
-    let bar = has_bar.then(|| {
-        let bar_inset = scale(5, dpi);
-        let avail = (cancel.left - cell.left).max(0);
-        let width = scale(96, dpi).min(avail / 3);
-        Rect {
-            left: cell.left + pad,
-            top: cell.top + bar_inset,
-            right: cell.left + pad + width,
-            bottom: (cell.bottom - bar_inset).max(cell.top + bar_inset),
-        }
-    });
-    let label_left = bar.map_or(cell.left + pad, |b| b.right + pad);
-    let label = Rect {
-        left: label_left,
-        top: cell.top,
-        right: (cancel.left - pad).max(label_left),
-        bottom: cell.bottom,
-    };
-    CancelLayout { bar, label, cancel }
+/// Parts of a row's state cell with one inline button on the right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OneButtonLayout {
+    pub(crate) line1: Rect,
+    pub(crate) line2: Rect,
+    pub(crate) button: Option<Rect>,
 }
 
-/// Places the finished label and its «Открыть» and «Папка» buttons inside `cell`.
-pub(crate) fn done_layout(cell: Rect, dpi: i32, open_w: i32, folder_w: i32) -> DoneLayout {
-    let pad = scale(6, dpi);
-    let btn_pad = scale(8, dpi);
+/// Splits a two-line cell vertically into top and bottom text rectangles.
+pub(crate) const fn two_lines(area: Rect, dpi: i32) -> (Rect, Rect) {
+    let pad_y = scale(5, dpi);
+    let inner_top = area.top + pad_y;
+    let inner_bottom = area.bottom - pad_y;
+    let mid = inner_top + (inner_bottom - inner_top) / 2;
+    (
+        Rect {
+            left: area.left,
+            top: inner_top,
+            right: area.right,
+            bottom: mid,
+        },
+        Rect {
+            left: area.left,
+            top: mid,
+            right: area.right,
+            bottom: inner_bottom,
+        },
+    )
+}
+
+/// Places the two-line status / progress bar and the right-aligned cancel glyph inside `cell`.
+pub(crate) fn cancel_layout(cell: Rect, dpi: i32, has_bar: bool) -> CancelLayout {
+    let pad = scale(8, dpi);
+    let cancel_size = scale(26, dpi);
+    let center_y = cell.top + (cell.bottom - cell.top) / 2;
+    let cancel = Rect {
+        left: (cell.right - pad - cancel_size).max(cell.left),
+        top: center_y - cancel_size / 2,
+        right: (cell.right - pad).max(cell.left),
+        bottom: center_y + cancel_size / 2,
+    };
+    let text_area = Rect {
+        left: cell.left + pad,
+        top: cell.top,
+        right: (cancel.left - pad).max(cell.left + pad),
+        bottom: cell.bottom,
+    };
+    let (line1, line2) = two_lines(text_area, dpi);
+    let bar = has_bar.then(|| {
+        let bar_h = scale(12, dpi).max(6);
+        let bar_top = line2.top + ((line2.bottom - line2.top - bar_h) / 2).max(0);
+        Rect {
+            left: line2.left,
+            top: bar_top,
+            right: line2.right,
+            bottom: (bar_top + bar_h).min(line2.bottom),
+        }
+    });
+    CancelLayout {
+        line1,
+        line2,
+        bar,
+        cancel,
+    }
+}
+
+/// Places two-line text on the left and two vertically centered buttons on the right.
+pub(crate) fn two_button_layout(
+    cell: Rect,
+    dpi: i32,
+    first_w: i32,
+    second_w: i32,
+) -> TwoButtonLayout {
+    let pad = scale(8, dpi);
+    let btn_pad = scale(10, dpi);
     let btn_gap = scale(6, dpi);
-    let inset = scale(3, dpi);
-    let folder_right = cell.right - pad;
-    let folder_left = folder_right - (folder_w + 2 * btn_pad);
-    let open_right = folder_left - btn_gap;
-    let open_left = open_right - (open_w + 2 * btn_pad);
-    let min_label = scale(56, dpi);
-    if open_left - pad - (cell.left + pad) >= min_label {
-        let open = Rect {
-            left: open_left,
-            top: cell.top + inset,
-            right: open_right,
-            bottom: (cell.bottom - inset).max(cell.top + inset),
+    let btn_h = scale(28, dpi);
+    let center_y = cell.top + (cell.bottom - cell.top) / 2;
+    let btn_top = (center_y - btn_h / 2).max(cell.top + scale(2, dpi));
+    let btn_bottom = (btn_top + btn_h).min(cell.bottom - scale(2, dpi));
+    let second_right = cell.right - pad;
+    let second_left = second_right - (second_w + 2 * btn_pad);
+    let first_right = second_left - btn_gap;
+    let first_left = first_right - (first_w + 2 * btn_pad);
+    let min_label = scale(72, dpi);
+    if first_left - pad - (cell.left + pad) >= min_label {
+        let first = Rect {
+            left: first_left,
+            top: btn_top,
+            right: first_right,
+            bottom: btn_bottom,
         };
-        let folder = Rect {
-            left: folder_left,
-            top: cell.top + inset,
-            right: folder_right,
-            bottom: (cell.bottom - inset).max(cell.top + inset),
+        let second = Rect {
+            left: second_left,
+            top: btn_top,
+            right: second_right,
+            bottom: btn_bottom,
         };
-        let label = Rect {
-            left: cell.left + pad,
-            top: cell.top,
-            right: open_left - pad,
-            bottom: cell.bottom,
-        };
-        DoneLayout {
-            label,
-            buttons: Some((open, folder)),
+        let (line1, line2) = two_lines(
+            Rect {
+                left: cell.left + pad,
+                top: cell.top,
+                right: first_left - pad,
+                bottom: cell.bottom,
+            },
+            dpi,
+        );
+        TwoButtonLayout {
+            line1,
+            line2,
+            buttons: Some((first, second)),
         }
     } else {
-        DoneLayout {
-            label: Rect {
+        let (line1, line2) = two_lines(
+            Rect {
                 left: cell.left + pad,
                 top: cell.top,
                 right: (cell.right - pad).max(cell.left + pad),
                 bottom: cell.bottom,
             },
+            dpi,
+        );
+        TwoButtonLayout {
+            line1,
+            line2,
             buttons: None,
+        }
+    }
+}
+
+/// Places two-line text on the left and one vertically centered button on the right.
+pub(crate) fn one_button_layout(cell: Rect, dpi: i32, button_w: i32) -> OneButtonLayout {
+    let pad = scale(8, dpi);
+    let btn_pad = scale(10, dpi);
+    let btn_h = scale(28, dpi);
+    let center_y = cell.top + (cell.bottom - cell.top) / 2;
+    let btn_top = (center_y - btn_h / 2).max(cell.top + scale(2, dpi));
+    let btn_bottom = (btn_top + btn_h).min(cell.bottom - scale(2, dpi));
+    let btn_right = cell.right - pad;
+    let btn_left = btn_right - (button_w + 2 * btn_pad);
+    let min_label = scale(64, dpi);
+    if btn_left - pad - (cell.left + pad) >= min_label {
+        let button = Rect {
+            left: btn_left,
+            top: btn_top,
+            right: btn_right,
+            bottom: btn_bottom,
+        };
+        let (line1, line2) = two_lines(
+            Rect {
+                left: cell.left + pad,
+                top: cell.top,
+                right: btn_left - pad,
+                bottom: cell.bottom,
+            },
+            dpi,
+        );
+        OneButtonLayout {
+            line1,
+            line2,
+            button: Some(button),
+        }
+    } else {
+        let (line1, line2) = two_lines(
+            Rect {
+                left: cell.left + pad,
+                top: cell.top,
+                right: (cell.right - pad).max(cell.left + pad),
+                bottom: cell.bottom,
+            },
+            dpi,
+        );
+        OneButtonLayout {
+            line1,
+            line2,
+            button: None,
         }
     }
 }
@@ -132,20 +257,36 @@ pub(crate) fn hit(
     x: i32,
     y: i32,
     dpi: i32,
-    open_w: i32,
-    folder_w: i32,
+    widths: ButtonWidths,
 ) -> Option<RowAction> {
     if !row.state.is_over() {
         let parts = cancel_layout(cell, dpi, row.permille().is_some());
         return parts.cancel.contains(x, y).then_some(RowAction::Cancel);
     }
     if row.state == JobState::Done && row.file.is_some() {
-        let (open, folder) = done_layout(cell, dpi, open_w, folder_w).buttons?;
+        let (open, folder) = two_button_layout(cell, dpi, widths.open, widths.folder).buttons?;
         if open.contains(x, y) {
             return Some(RowAction::Open);
         }
         if folder.contains(x, y) {
             return Some(RowAction::Folder);
+        }
+        return None;
+    }
+    if matches!(row.state, JobState::Failed(_)) {
+        let (retry, why) = two_button_layout(cell, dpi, widths.retry, widths.why).buttons?;
+        if retry.contains(x, y) {
+            return Some(RowAction::Retry);
+        }
+        if why.contains(x, y) {
+            return Some(RowAction::Why);
+        }
+        return None;
+    }
+    if row.state == JobState::Cancelled {
+        let retry = one_button_layout(cell, dpi, widths.retry).button?;
+        if retry.contains(x, y) {
+            return Some(RowAction::Retry);
         }
     }
     None
@@ -160,7 +301,7 @@ mod tests {
     use pastegrab_domain::job::{FailureKind, JobId, JobState};
     use pastegrab_domain::profile::ProfileKind;
 
-    use super::{Rect, RowAction, cancel_layout, done_layout, hit};
+    use super::{ButtonWidths, Rect, RowAction, cancel_layout, hit, two_button_layout};
 
     fn row(state: JobState) -> Row {
         Row {
@@ -174,17 +315,18 @@ mod tests {
             no_plan: None,
             progress: None,
             file: None,
+            file_size: None,
             failure: None,
         }
     }
 
     #[test]
-    fn a_running_row_places_cancel_at_the_right_without_overlap() {
+    fn running_row_stacks_label_above_bar_and_hits_cancel() {
         let cell = Rect {
             left: 360,
-            top: 28,
-            right: 720,
-            bottom: 56,
+            top: 54,
+            right: 780,
+            bottom: 108,
         };
         let mut active = row(JobState::Fetching);
         active.progress = Some((
@@ -198,34 +340,30 @@ mod tests {
         ));
         let layout = cancel_layout(cell, 96, true);
         let bar = layout.bar.expect("progress bar");
-        assert!(bar.right < layout.label.left);
-        assert!(layout.label.right < layout.cancel.left);
-        assert!(layout.cancel.right < cell.right);
+        assert!(layout.line1.bottom <= bar.top);
+        assert!(bar.right < layout.cancel.left);
         let cx = i32::midpoint(layout.cancel.left, layout.cancel.right);
         let cy = i32::midpoint(layout.cancel.top, layout.cancel.bottom);
-        assert_eq!(
-            hit(&active, cell, cx, cy, 96, 60, 50),
-            Some(RowAction::Cancel)
-        );
-        assert_eq!(hit(&active, cell, bar.left + 2, cy, 96, 60, 50), None);
+        let w = ButtonWidths::default();
+        assert_eq!(hit(&active, cell, cx, cy, 96, w), Some(RowAction::Cancel));
+        assert_eq!(hit(&active, cell, bar.left + 2, cy, 96, w), None);
     }
 
     #[test]
-    fn a_finished_row_hits_open_and_folder_and_drops_them_when_too_narrow() {
+    fn done_failed_and_cancelled_rows_hit_their_inline_buttons() {
         let cell = Rect {
             left: 360,
             top: 0,
-            right: 720,
-            bottom: 28,
+            right: 800,
+            bottom: 54,
         };
+        let w = ButtonWidths::default();
+        let mid_y = 27;
+
         let mut done = row(JobState::Done);
         done.file = Some(PathBuf::from("C:\\Videos\\a.mp4"));
-        let layout = done_layout(cell, 96, 64, 48);
-        let (open, folder) = layout.buttons.expect("buttons fit");
-        assert!(layout.label.right < open.left);
-        assert!(open.right < folder.left);
-        assert!(folder.right < cell.right);
-        let mid_y = 14;
+        let layout = two_button_layout(cell, 96, w.open, w.folder);
+        let (open, folder) = layout.buttons.expect("done buttons");
         assert_eq!(
             hit(
                 &done,
@@ -233,8 +371,7 @@ mod tests {
                 i32::midpoint(open.left, open.right),
                 mid_y,
                 96,
-                64,
-                48
+                w
             ),
             Some(RowAction::Open)
         );
@@ -245,23 +382,49 @@ mod tests {
                 i32::midpoint(folder.left, folder.right),
                 mid_y,
                 96,
-                64,
-                48
+                w
             ),
             Some(RowAction::Folder)
         );
-        assert_eq!(hit(&done, cell, cell.left + 10, mid_y, 96, 64, 48), None);
+
+        let failed = row(JobState::Failed(FailureKind::GeoBlocked));
+        let flayout = two_button_layout(cell, 96, w.retry, w.why);
+        let (retry, why) = flayout.buttons.expect("failed buttons");
+        assert_eq!(
+            hit(
+                &failed,
+                cell,
+                i32::midpoint(retry.left, retry.right),
+                mid_y,
+                96,
+                w
+            ),
+            Some(RowAction::Retry)
+        );
+        assert_eq!(
+            hit(
+                &failed,
+                cell,
+                i32::midpoint(why.left, why.right),
+                mid_y,
+                96,
+                w
+            ),
+            Some(RowAction::Why)
+        );
+
+        let cancelled = row(JobState::Cancelled);
+        assert_eq!(
+            hit(&cancelled, cell, cell.right - 20, mid_y, 96, w),
+            Some(RowAction::Retry)
+        );
 
         let narrow = Rect {
             left: 0,
             top: 0,
             right: 120,
-            bottom: 28,
+            bottom: 54,
         };
-        assert_eq!(done_layout(narrow, 96, 64, 48).buttons, None);
-        assert_eq!(hit(&done, narrow, 100, mid_y, 96, 64, 48), None);
-
-        let failed = row(JobState::Failed(FailureKind::Network));
-        assert_eq!(hit(&failed, cell, 700, mid_y, 96, 64, 48), None);
+        assert_eq!(two_button_layout(narrow, 96, w.retry, w.why).buttons, None);
     }
 }

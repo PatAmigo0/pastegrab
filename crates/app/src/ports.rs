@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use pastegrab_domain::job::{JobId, JobState};
 use pastegrab_domain::link::Link;
 use pastegrab_domain::media::{FileProbe, MediaInfo};
+use pastegrab_domain::network::{BrowserChoice, ProxyMode};
 use pastegrab_domain::plan::{Convert, FetchPlan, PlanError};
 use pastegrab_domain::profile::{HeightCap, ProfileKind};
 
@@ -211,13 +212,13 @@ pub trait Files: Send + Sync {
     /// Whether anything exists at `path`.
     fn exists(&self, path: &Path) -> bool;
 
-    /// Moves `from` to `to` on the same volume, never replacing an existing `to`, and marks the
-    /// result as downloaded where the system has such a mark.
+    /// Moves `from` to `to` on the same volume, never replacing an existing `to`, marks the
+    /// result as downloaded where the system has such a mark, and returns its byte size if known.
     ///
     /// # Errors
     ///
     /// Errors from the operating system, `AlreadyExists` among them.
-    fn place(&self, from: &Path, to: &Path) -> io::Result<()>;
+    fn place(&self, from: &Path, to: &Path) -> io::Result<Option<u64>>;
 
     /// Removes a working folder and everything in it; a missing folder is fine.
     ///
@@ -244,6 +245,18 @@ pub struct Choices {
     pub max_height: Option<HeightCap>,
     /// Override for parallel downloads (`1..=4`); `None` follows `deploy.json`.
     pub downloads: Option<u8>,
+    /// Proxy routing override; `None` follows Windows system proxy and VPN.
+    pub proxy: Option<ProxyMode>,
+    /// Browser cookies source for yt-dlp; `None` disables cookie reading.
+    pub browser: Option<BrowserChoice>,
+    /// Whether the daily background update check runs automatically; `None` keeps it on.
+    pub auto_update: Option<bool>,
+    /// Whether update notifications (sound, tray balloon, banner) are shown; `None` keeps them on.
+    pub update_notifications: Option<bool>,
+    /// Whether anonymized hardware telemetry is sent once per version; `None` keeps it on.
+    pub telemetry: Option<bool>,
+    /// Last app version the person saw; a newer running version shows the update banner once.
+    pub last_version: Option<String>,
 }
 
 /// Keeps the person's choices.
@@ -310,6 +323,8 @@ pub enum ViewUpdate {
         id: JobId,
         /// Where it landed.
         file: PathBuf,
+        /// File size on disk in bytes, when known.
+        size: Option<u64>,
     },
     /// The job stopped.
     Failed {

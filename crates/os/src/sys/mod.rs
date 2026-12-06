@@ -7,13 +7,13 @@ mod win;
 
 #[cfg(unix)]
 pub(crate) use unix::{
-    Contained, configure, harden_dll_search, mark_downloaded, move_no_replace, quiet_child_errors,
-    short_path,
+    Contained, configure, detected_browsers, gpu_names, harden_dll_search, mark_downloaded,
+    move_no_replace, quiet_child_errors, short_path, system_proxy,
 };
 #[cfg(windows)]
 pub(crate) use win::{
-    Contained, configure, harden_dll_search, mark_downloaded, move_no_replace, quiet_child_errors,
-    short_path,
+    Contained, configure, detected_browsers, gpu_names, harden_dll_search, mark_downloaded,
+    move_no_replace, quiet_child_errors, short_path, system_proxy,
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

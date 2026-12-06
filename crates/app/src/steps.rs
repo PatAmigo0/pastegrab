@@ -9,6 +9,7 @@ use pastegrab_domain::plan::plan_convert;
 
 use crate::cancel::Cancel;
 use crate::failure::Failure;
+use crate::network::SharedNetwork;
 use crate::ports::{
     FetchRequest, Fetcher, Files, MediaProbe, ProgressSink, Resolved, Resolver, SettingsStore,
     Transcoder,
@@ -29,6 +30,8 @@ pub struct Ports {
     pub files: Box<dyn Files>,
     /// Keeps the person's choices; a run without one forgets them.
     pub settings: Option<Box<dyn SettingsStore>>,
+    /// Live network preferences shared with resolvers and fetchers.
+    pub network: SharedNetwork,
 }
 
 /// Asks the first resolver that accepts the link.
@@ -85,7 +88,7 @@ pub fn convert(
     task: &ConvertTask,
     progress: &dyn ProgressSink,
     cancel: &Cancel,
-) -> Result<PathBuf, Failure> {
+) -> Result<(PathBuf, Option<u64>), Failure> {
     let found = ports.probe.probe(&task.file, cancel)?;
     let profile = task.profile.profile();
     let ext = profile.container.extension();
@@ -96,7 +99,7 @@ pub fn convert(
     })
     .ok_or_else(|| Failure::internal("the destination path leaves no room for a file name"))?;
     let target = task.dest.join(name);
-    let placed = match plan_convert(&found, &profile, None) {
+    let placed = match plan_convert(&found, &profile, task.trim) {
         None => ports.files.place(&task.file, &target),
         Some(plan) => {
             let converted = task.file.with_file_name(format!("converted.{ext}"));
@@ -111,12 +114,12 @@ pub fn convert(
             ports.files.place(&converted, &target)
         }
     };
-    placed.map_err(|e| io_failure(&e, "placing the file"))?;
+    let size = placed.map_err(|e| io_failure(&e, "placing the file"))?;
     for dir in &task.cleanup {
         // A leftover folder costs disk space, not the download; the sweep at start catches it.
         let _ = ports.files.remove_tree(dir);
     }
-    Ok(target)
+    Ok((target, size))
 }
 
 fn io_failure(e: &io::Error, doing: &str) -> Failure {

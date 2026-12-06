@@ -1,15 +1,45 @@
 //! The board in the person's words.
 
+use std::fmt::Write as _;
+use std::time::Duration;
+
 use pastegrab_app::board::Row;
 use pastegrab_app::ports::{Phase, Progress};
 use pastegrab_app::tutorial::Prompt;
 use pastegrab_domain::job::{FailureKind, JobState};
-use pastegrab_domain::plan::PlanError;
-use pastegrab_i18n::Strings;
+use pastegrab_domain::network::{extract_geo_countries, redact_secrets};
+use pastegrab_domain::plan::{PlanError, Section, parse_timecode};
+use pastegrab_domain::profile::{Container, ProfileKind};
+use pastegrab_i18n::{Failures, Strings};
 
 const SEPARATOR: &str = " · ";
 
-/// The state column of a row.
+/// Primary title shown on line 1 of the file column.
+pub(crate) fn row_title(row: &Row) -> String {
+    if let Some(title) = &row.title
+        && !title.trim().is_empty()
+    {
+        return title.clone();
+    }
+    readable_url(&row.url)
+}
+
+/// Secondary metadata line shown under the title: site, length, format and size.
+pub(crate) fn row_subtitle(row: &Row, s: &Strings) -> String {
+    let mut parts = vec![host(&row.url).to_owned()];
+    if let Some(secs) = row.duration {
+        parts.push((s.duration)(secs));
+    }
+    parts.push(profile_badge(row.profile).to_owned());
+    if let Some(bytes) = row.file_size {
+        parts.push((s.exact_size)(bytes));
+    } else if let Some(bytes) = row.plan.as_ref().and_then(|p| p.expected_bytes) {
+        parts.push((s.size)(bytes));
+    }
+    parts.join(SEPARATOR)
+}
+
+/// The state column's primary line (also exposed to screen readers).
 pub(crate) fn state(row: &Row, s: &Strings) -> String {
     let states = &s.states;
     match row.state {
@@ -31,6 +61,23 @@ pub(crate) fn state(row: &Row, s: &Strings) -> String {
     }
 }
 
+/// Secondary hint line in the state column when no progress bar is drawn.
+pub(crate) fn state_subline(row: &Row, s: &Strings) -> Option<String> {
+    match row.state {
+        JobState::Ready => Some(match row.no_plan {
+            Some(reason) => no_plan(reason, s).to_owned(),
+            None => s.ready_hint.to_owned(),
+        }),
+        JobState::Done => row
+            .file
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|name| name.to_string_lossy().into_owned()),
+        JobState::Failed(kind) => Some(failure_hint(kind, s).to_owned()),
+        _ => None,
+    }
+}
+
 fn running(row: &Row, s: &Strings) -> String {
     let states = &s.states;
     let Some((phase, progress)) = row.progress else {
@@ -48,10 +95,20 @@ fn running(row: &Row, s: &Strings) -> String {
     let Some(percent) = percent(progress) else {
         return word.into();
     };
-    match progress.speed.filter(|_| phase == Phase::Download) {
+    let mut text = match progress.speed.filter(|_| phase == Phase::Download) {
         Some(speed) => format!("{word} {percent}%, {}", (s.speed)(speed)),
         None => format!("{word} {percent}%"),
+    };
+    if phase == Phase::Download
+        && let Some(eta) = progress
+            .eta
+            .filter(|&secs| secs > 0)
+            .and_then(|secs| u32::try_from(secs).ok())
+    {
+        text.push_str(SEPARATOR);
+        text.push_str(&(s.duration)(eta));
     }
+    text
 }
 
 fn percent(progress: Progress) -> Option<u64> {
@@ -105,21 +162,69 @@ pub(crate) fn notice(row: &Row, s: &Strings) -> Option<Notice> {
 }
 
 pub(crate) const fn failure(kind: FailureKind, s: &Strings) -> &'static str {
-    let f = &s.failures;
+    pick_failure(kind, &s.failures)
+}
+
+pub(crate) const fn failure_hint(kind: FailureKind, s: &Strings) -> &'static str {
+    pick_failure(kind, &s.failure_hints)
+}
+
+pub(crate) const fn failure_advice(kind: FailureKind, s: &Strings) -> &'static str {
+    pick_failure(kind, &s.failure_dialog.advice)
+}
+
+/// Whether opening Settings (proxy or browser login) can help resolve `kind`.
+pub(crate) const fn failure_suggests_settings(kind: FailureKind) -> bool {
+    matches!(
+        kind,
+        FailureKind::GeoBlocked
+            | FailureKind::ProxyError
+            | FailureKind::Network
+            | FailureKind::BotWall
+            | FailureKind::BotCheck
+            | FailureKind::NeedsLogin
+            | FailureKind::EngineOutdated
+    )
+}
+
+/// Builds a credential-scrubbed diagnostic report for a failed job.
+pub(crate) fn failure_report(version: &str, row: &Row, recent_log: &str) -> String {
+    let mut out = format!("pastegrab {version}\nURL: {}\n", redact_secrets(&row.url));
+    if let Some(stop) = &row.failure {
+        let _ = writeln!(out, "Failure: {:?}", stop.kind);
+        if let Some(countries) = extract_geo_countries(&stop.detail) {
+            let _ = writeln!(out, "Available in: {countries}");
+        }
+        out.push_str("\n--- Tool output ---\n");
+        out.push_str(&redact_secrets(&stop.detail));
+        out.push('\n');
+    }
+    if !recent_log.trim().is_empty() {
+        out.push_str("\n--- Recent log ---\n");
+        out.push_str(&redact_secrets(recent_log));
+        out.push('\n');
+    }
+    out
+}
+
+const fn pick_failure(kind: FailureKind, table: &Failures) -> &'static str {
     match kind {
-        FailureKind::EngineOutdated => f.engine_outdated,
-        FailureKind::BotWall => f.bot_wall,
-        FailureKind::BotCheck => f.bot_check,
-        FailureKind::NeedsLogin => f.needs_login,
-        FailureKind::Unavailable => f.unavailable,
-        FailureKind::NotStarted => f.not_started,
-        FailureKind::Unsupported => f.unsupported,
-        FailureKind::Expired => f.expired,
-        FailureKind::Network => f.network,
-        FailureKind::DiskFull => f.disk_full,
-        FailureKind::ToolBroken => f.tool_broken,
-        FailureKind::NoFormat => f.no_format,
-        FailureKind::Internal => f.internal,
+        FailureKind::EngineOutdated => table.engine_outdated,
+        FailureKind::BotWall => table.bot_wall,
+        FailureKind::BotCheck => table.bot_check,
+        FailureKind::NeedsLogin => table.needs_login,
+        FailureKind::Unavailable => table.unavailable,
+        FailureKind::GeoBlocked => table.geo_blocked,
+        FailureKind::DrmProtected => table.drm_protected,
+        FailureKind::ProxyError => table.proxy_error,
+        FailureKind::NotStarted => table.not_started,
+        FailureKind::Unsupported => table.unsupported,
+        FailureKind::Expired => table.expired,
+        FailureKind::Network => table.network,
+        FailureKind::DiskFull => table.disk_full,
+        FailureKind::ToolBroken => table.tool_broken,
+        FailureKind::NoFormat => table.no_format,
+        FailureKind::Internal => table.internal,
     }
 }
 
@@ -131,6 +236,32 @@ const fn no_plan(reason: PlanError, s: &Strings) -> &'static str {
     }
 }
 
+/// Parses the preview card's "from" and "to" fragment inputs for a video of optional `duration`
+/// seconds. Returns `Ok(None)` when both inputs are empty, `Ok(Some(section))` for a valid range,
+/// or `Err(())` when syntax or ordering is invalid.
+pub(crate) fn parse_fragment(
+    from: &str,
+    to: &str,
+    duration: Option<u32>,
+) -> Result<Option<Section>, ()> {
+    let from = from.trim();
+    let to = to.trim();
+    if from.is_empty() && to.is_empty() {
+        return Ok(None);
+    }
+    let start = if from.is_empty() {
+        Duration::ZERO
+    } else {
+        parse_timecode(from).ok_or(())?
+    };
+    let end = if to.is_empty() {
+        Duration::from_secs(u64::from(duration.ok_or(())?))
+    } else {
+        parse_timecode(to).ok_or(())?
+    };
+    Section::new(start, end).map(Some).ok_or(())
+}
+
 /// The body text for a tutorial step.
 pub(crate) const fn tutorial_prompt(prompt: Prompt, s: &Strings) -> &'static str {
     let steps = &s.tutorial.steps;
@@ -140,6 +271,38 @@ pub(crate) const fn tutorial_prompt(prompt: Prompt, s: &Strings) -> &'static str
         Prompt::Choose => steps[2],
         Prompt::List => steps[3],
         Prompt::Folder => steps[4],
+    }
+}
+
+const fn profile_badge(kind: ProfileKind) -> &'static str {
+    if matches!(kind, ProfileKind::Analysis) {
+        return "MP4 · Для анализа";
+    }
+    match kind.profile().container {
+        Container::Mp4 => "MP4",
+        Container::Mkv => "MKV",
+        Container::M4a => "M4A",
+        Container::Mp3 => "MP3",
+    }
+}
+
+fn readable_url(url: &str) -> String {
+    let site = host(url);
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let path = rest
+        .split_once('/')
+        .map_or("", |(_, path)| path)
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_matches('/');
+    let slug = path.rsplit('/').find(|seg| !seg.is_empty());
+    match slug {
+        Some(seg) if seg != "watch" && seg != "video" => {
+            let pretty = seg.replace(['-', '_'], " ");
+            format!("{site}{SEPARATOR}{pretty}")
+        }
+        _ => url.to_owned(),
     }
 }
 
@@ -163,7 +326,10 @@ mod tests {
     use pastegrab_domain::profile::ProfileKind;
     use pastegrab_i18n::RU;
 
-    use super::{card_detail, card_title, notice, state, tutorial_prompt};
+    use super::{
+        card_detail, card_title, failure_report, notice, parse_fragment, row_subtitle, row_title,
+        state, state_subline, tutorial_prompt,
+    };
 
     fn row(state: JobState) -> Row {
         Row {
@@ -183,6 +349,7 @@ mod tests {
             no_plan: None,
             progress: None,
             file: None,
+            file_size: None,
             failure: None,
         }
     }
@@ -200,16 +367,57 @@ mod tests {
                 done: 450,
                 total: Some(1000),
                 speed: Some(2_150_000),
-                eta: None,
+                eta: Some(40),
             },
         ));
-        assert_eq!(state(&fetching, &RU), "Загрузка 45%, 2,1 МБ/с");
+        assert_eq!(state(&fetching, &RU), "Загрузка 45%, 2,1 МБ/с · 0:40");
         assert_eq!(state(&row(JobState::Converting), &RU), "Конвертация");
-        let failed = row(JobState::Failed(FailureKind::Unavailable));
+        let geo = row(JobState::Failed(FailureKind::GeoBlocked));
+        assert_eq!(state(&geo, &RU), "Видео закрыто для вашей страны");
         assert_eq!(
-            state(&failed, &RU),
-            "Видео удалено или закрыто для вашей страны"
+            state_subline(&geo, &RU).as_deref(),
+            Some("Включите VPN или прокси и повторите")
         );
+    }
+
+    #[test]
+    fn row_title_and_subtitle_format_cleanly() {
+        let mut unprobed = row(JobState::Failed(FailureKind::GeoBlocked));
+        unprobed.title = None;
+        unprobed.url = "https://olympics.com/ru/video/best-of-slavomir-knazovicky".into();
+        unprobed.duration = None;
+        unprobed.plan = None;
+        assert_eq!(
+            row_title(&unprobed),
+            "olympics.com · best of slavomir knazovicky"
+        );
+        assert_eq!(row_subtitle(&unprobed, &RU), "olympics.com · MP4");
+
+        let mut done = row(JobState::Done);
+        done.file = Some(PathBuf::from("C:\\Videos\\Забег.mp4"));
+        done.file_size = Some(64_000_000);
+        assert_eq!(
+            row_subtitle(&done, &RU),
+            "youtube.com · 2:41:04 · MP4 · 64 МБ"
+        );
+    }
+
+    #[test]
+    fn failure_report_scrubs_proxy_credentials() {
+        let mut failed = row(JobState::Failed(FailureKind::ProxyError));
+        failed.failure = Some(Failure::new(
+            FailureKind::ProxyError,
+            "ERROR: proxy http://user:topsecret@127.0.0.1:8080 failed",
+        ));
+        let report = failure_report(
+            "0.4.0",
+            &failed,
+            "Proxy map: {'http': 'http://a:b@1.2.3.4'}",
+        );
+        assert!(!report.contains("topsecret"));
+        assert!(!report.contains("a:b"));
+        assert!(report.contains("pastegrab 0.4.0"));
+        assert!(report.contains("ProxyError"));
     }
 
     #[test]
@@ -241,7 +449,7 @@ mod tests {
         stopped.failure = Some(Failure::new(FailureKind::Network, "connection reset"));
         let failed = notice(&stopped, &RU).expect("a notice");
         assert_eq!(failed.title, "Видео не скачалось");
-        assert_eq!(failed.body, "Забег на 100 метров\nНет связи с интернетом");
+        assert_eq!(failed.body, "Забег на 100 метров\nНет связи с сайтом");
         assert!(failed.failed);
         assert_eq!(
             notice(&row(JobState::Failed(FailureKind::Network)), &RU),
@@ -255,5 +463,17 @@ mod tests {
             assert_eq!(tutorial_prompt(step.prompt, &RU), RU.tutorial.steps[i]);
             assert_ne!(tutorial_prompt(step.prompt, &RU), "");
         }
+    }
+
+    #[test]
+    fn parse_fragment_handles_empty_half_open_and_invalid_ranges() {
+        assert_eq!(parse_fragment("", "", Some(600)), Ok(None));
+        let half_start = parse_fragment("", "1:30", None).expect("valid");
+        assert_eq!(half_start.map(|s| s.length().as_secs()), Some(90));
+        let half_end = parse_fragment("1:00", "", Some(180)).expect("valid");
+        assert_eq!(half_end.map(|s| s.length().as_secs()), Some(120));
+        assert!(parse_fragment("1:00", "", None).is_err());
+        assert!(parse_fragment("2:00", "1:00", Some(300)).is_err());
+        assert!(parse_fragment("abc", "1:00", Some(300)).is_err());
     }
 }

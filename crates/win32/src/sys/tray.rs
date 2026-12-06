@@ -5,17 +5,19 @@ use std::cell::Cell;
 
 use pastegrab_i18n::RU;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD,
-    NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK, NIN_SELECT,
-    NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIIF_WARNING,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK,
+    NIN_SELECT, NOTIFY_ICON_INFOTIP_FLAGS, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetForegroundWindow, IsIconic,
-    IsWindowVisible, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterWindowMessageW, SW_HIDE,
-    SW_RESTORE, SW_SHOW, SetForegroundWindow, SetMenuDefaultItem, ShowWindow, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_NULL, WM_RBUTTONUP,
+    IsWindowVisible, MB_ICONASTERISK, MF_SEPARATOR, MF_STRING, PostMessageW,
+    RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetMenuDefaultItem,
+    ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CONTEXTMENU,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
 };
 use windows::core::{HSTRING, w};
 
@@ -29,10 +31,11 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const MENU_OPEN: usize = 1;
 const MENU_EXIT: usize = 2;
 
-/// Action requested from the tray menu that the main window must carry out.
+/// Action requested from the tray menu or balloon that the main window must carry out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TrayAction {
     None,
+    OpenUpdates,
     Exit,
 }
 
@@ -40,6 +43,7 @@ pub(super) struct Tray {
     created: u32,
     shown: Cell<bool>,
     pinned: Cell<bool>,
+    update_balloon: Cell<bool>,
 }
 
 impl Tray {
@@ -50,6 +54,7 @@ impl Tray {
             created,
             shown: Cell::new(false),
             pinned: Cell::new(false),
+            update_balloon: Cell::new(false),
         }
     }
 
@@ -86,15 +91,35 @@ impl Tray {
         if in_front(hwnd) {
             return;
         }
+        self.update_balloon.set(false);
+        self.show_balloon(
+            hwnd,
+            notice.title,
+            &notice.body,
+            if notice.failed {
+                NIIF_WARNING
+            } else {
+                NIIF_INFO
+            },
+        );
+    }
+
+    /// Plays the system notification chime and shows a small Windows notification for an update,
+    /// even when the main window is open.
+    pub(super) fn announce_update(&self, hwnd: HWND, title: &str, body: &str) {
+        // SAFETY: plays the user's configured Windows notification chime.
+        let _ = unsafe { MessageBeep(MB_ICONASTERISK) };
+        self.update_balloon.set(true);
+        // NIIF_NOSOUND avoids double-chiming on top of MessageBeep.
+        self.show_balloon(hwnd, title, body, NIIF_INFO | NIIF_NOSOUND);
+    }
+
+    fn show_balloon(&self, hwnd: HWND, title: &str, body: &str, flags: NOTIFY_ICON_INFOTIP_FLAGS) {
         let mut data = icon(hwnd);
         data.uFlags |= NIF_INFO;
-        copy(&mut data.szInfoTitle, notice.title);
-        copy(&mut data.szInfo, &notice.body);
-        data.dwInfoFlags = if notice.failed {
-            NIIF_WARNING
-        } else {
-            NIIF_INFO
-        };
+        copy(&mut data.szInfoTitle, title);
+        copy(&mut data.szInfo, body);
+        data.dwInfoFlags = flags;
         if self.shown.replace(true) {
             // SAFETY: `data` describes this window's icon and outlives the call.
             let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const data) };
@@ -106,11 +131,22 @@ impl Tray {
     /// The icon's own messages; with version 4 the event sits in the low word.
     pub(super) fn message(&self, hwnd: HWND, lparam: LPARAM) -> TrayAction {
         match u32::try_from(lparam.0 & 0xFFFF).unwrap_or(0) {
-            NIN_BALLOONUSERCLICK | NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+            NIN_BALLOONUSERCLICK => {
+                let is_update = self.update_balloon.replace(false);
+                self.unpark(hwnd);
+                if is_update {
+                    TrayAction::OpenUpdates
+                } else {
+                    TrayAction::None
+                }
+            }
+            NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                self.update_balloon.set(false);
                 self.unpark(hwnd);
                 TrayAction::None
             }
             NIN_BALLOONTIMEOUT => {
+                self.update_balloon.set(false);
                 if !self.pinned.get() {
                     self.remove(hwnd);
                 }
@@ -121,9 +157,18 @@ impl Tray {
         }
     }
 
+    /// Drops the tray icon when the window regains focus, unless an update balloon is showing.
+    pub(super) fn on_activate(&self, hwnd: HWND) {
+        if self.update_balloon.get() && !self.pinned.get() {
+            return;
+        }
+        self.remove(hwnd);
+    }
+
     /// Takes the icon away, once the person is back or the window closes.
     pub(super) fn remove(&self, hwnd: HWND) {
         self.pinned.set(false);
+        self.update_balloon.set(false);
         if self.shown.replace(false) {
             let data = icon(hwnd);
             // SAFETY: as in `announce`.

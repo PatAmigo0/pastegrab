@@ -7,6 +7,7 @@
 pub mod board;
 pub mod cancel;
 pub mod failure;
+pub mod network;
 pub mod ports;
 pub mod queue;
 pub mod runtime;

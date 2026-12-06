@@ -5,65 +5,127 @@ use pastegrab_domain::job::{FailureKind, Step};
 /// "DLL not found" and "entry point not found", from a tool that needs a newer Windows.
 const DLL_EXIT_CODES: [u32; 2] = [0xC000_0135, 0xC000_0139];
 
-/// First match wins, so a narrow pattern goes above a wider one.
+/// Lowercase patterns; first match wins, so narrow patterns go above wider ones.
 const PATTERNS: &[(&str, FailureKind)] = &[
-    ("No space left on device", FailureKind::DiskFull),
-    (
-        "There is not enough space on the disk",
-        FailureKind::DiskFull,
-    ),
-    ("[Errno 28]", FailureKind::DiskFull),
-    ("No module named", FailureKind::ToolBroken),
+    ("no space left on device", FailureKind::DiskFull),
+    ("not enough space on the disk", FailureKind::DiskFull),
+    ("[errno 28]", FailureKind::DiskFull),
+    ("no module named", FailureKind::ToolBroken),
     ("ffmpeg not found", FailureKind::ToolBroken),
-    ("Unsupported URL", FailureKind::Unsupported),
-    ("This live event will begin", FailureKind::NotStarted),
-    ("Premieres in", FailureKind::NotStarted),
+    ("impersonate target", FailureKind::BotWall),
+    ("drm protected", FailureKind::DrmProtected),
+    ("this video is drm", FailureKind::DrmProtected),
+    ("widevine", FailureKind::DrmProtected),
+    ("playready", FailureKind::DrmProtected),
+    ("fairplay", FailureKind::DrmProtected),
+    ("geo restriction", FailureKind::GeoBlocked),
+    ("geo-restricted", FailureKind::GeoBlocked),
+    ("georestricted", FailureKind::GeoBlocked),
+    ("geoblocked", FailureKind::GeoBlocked),
+    ("blocked it in your country", FailureKind::GeoBlocked),
+    ("blocked in your country", FailureKind::GeoBlocked),
+    ("available in your country", FailureKind::GeoBlocked),
+    ("not available in your country", FailureKind::GeoBlocked),
+    ("not available in your region", FailureKind::GeoBlocked),
+    ("not available from your location", FailureKind::GeoBlocked),
+    ("not available in your location", FailureKind::GeoBlocked),
+    ("use a vpn or a proxy", FailureKind::GeoBlocked),
+    ("http error 451", FailureKind::GeoBlocked),
+    ("unable to connect to proxy", FailureKind::ProxyError),
+    ("cannot connect to proxy", FailureKind::ProxyError),
+    ("tunnel connection failed", FailureKind::ProxyError),
+    ("proxyerror", FailureKind::ProxyError),
+    ("proxy error", FailureKind::ProxyError),
+    ("proxyconnect", FailureKind::ProxyError),
+    ("http error 407", FailureKind::ProxyError),
+    ("socks", FailureKind::ProxyError),
+    ("unsupported url", FailureKind::Unsupported),
+    ("this live event will begin", FailureKind::NotStarted),
+    ("premieres in", FailureKind::NotStarted),
+    ("the channel is not currently live", FailureKind::NotStarted),
     ("not a bot", FailureKind::BotCheck),
-    ("HTTP Error 429", FailureKind::BotCheck),
-    ("Private video", FailureKind::NeedsLogin),
-    ("Sign in to confirm your age", FailureKind::NeedsLogin),
+    ("http error 429", FailureKind::BotCheck),
+    ("too many requests", FailureKind::BotCheck),
+    ("private video", FailureKind::NeedsLogin),
+    ("sign in to confirm your age", FailureKind::NeedsLogin),
+    (
+        "only available for registered users",
+        FailureKind::NeedsLogin,
+    ),
+    ("login required", FailureKind::NeedsLogin),
+    ("members-only", FailureKind::NeedsLogin),
+    ("http error 401", FailureKind::NeedsLogin),
+    ("could not copy chrome cookie", FailureKind::NeedsLogin),
+    ("could not copy edge cookie", FailureKind::NeedsLogin),
+    ("could not copy opera cookie", FailureKind::NeedsLogin),
+    ("could not copy brave cookie", FailureKind::NeedsLogin),
+    ("could not find firefox cookies", FailureKind::NeedsLogin),
+    ("failed to decrypt with dpapi", FailureKind::NeedsLogin),
     ("--cookies-from-browser", FailureKind::NeedsLogin),
-    ("Video unavailable", FailureKind::Unavailable),
-    ("This video is unavailable", FailureKind::Unavailable),
-    ("This video has been removed", FailureKind::Unavailable),
-    ("available in your country", FailureKind::Unavailable),
-    ("HTTP Error 404", FailureKind::Unavailable),
-    ("HTTP Error 410", FailureKind::Unavailable),
-    ("Not found.", FailureKind::Unavailable),
-    ("Cloudflare anti-bot challenge", FailureKind::BotWall),
-    ("Unable to extract", FailureKind::EngineOutdated),
-    ("Signature extraction failed", FailureKind::EngineOutdated),
-    ("Signature solving failed", FailureKind::EngineOutdated),
+    ("video unavailable", FailureKind::Unavailable),
+    ("this video is unavailable", FailureKind::Unavailable),
+    ("this video has been removed", FailureKind::Unavailable),
+    (
+        "account associated with this video has been terminated",
+        FailureKind::Unavailable,
+    ),
+    ("http error 404", FailureKind::Unavailable),
+    ("http error 410", FailureKind::Unavailable),
+    ("not found.", FailureKind::Unavailable),
+    ("cloudflare anti-bot challenge", FailureKind::BotWall),
+    ("unable to extract", FailureKind::EngineOutdated),
+    ("signature extraction failed", FailureKind::EngineOutdated),
+    ("signature solving failed", FailureKind::EngineOutdated),
     ("n challenge solving failed", FailureKind::EngineOutdated),
-    ("Only images are available", FailureKind::EngineOutdated),
+    ("only images are available", FailureKind::EngineOutdated),
     ("please report this issue", FailureKind::EngineOutdated),
     ("timed out", FailureKind::Network),
-    ("Connection reset", FailureKind::Network),
-    ("Connection refused", FailureKind::Network),
-    ("Connection aborted", FailureKind::Network),
-    ("Network is unreachable", FailureKind::Network),
-    ("Temporary failure in name resolution", FailureKind::Network),
-    ("Name or service not known", FailureKind::Network),
+    ("connection reset", FailureKind::Network),
+    ("connection was reset", FailureKind::Network),
+    ("connection refused", FailureKind::Network),
+    ("connection aborted", FailureKind::Network),
+    ("connection failed", FailureKind::Network),
+    ("network is unreachable", FailureKind::Network),
+    ("temporary failure in name resolution", FailureKind::Network),
+    ("name or service not known", FailureKind::Network),
     ("getaddrinfo failed", FailureKind::Network),
-    ("Remote end closed connection", FailureKind::Network),
-    ("IncompleteRead", FailureKind::Network),
+    ("could not resolve host", FailureKind::Network),
+    ("remote end closed connection", FailureKind::Network),
+    ("empty reply from server", FailureKind::Network),
+    ("recv failure", FailureKind::Network),
+    ("failed to perform", FailureKind::Network),
+    ("incompleteread", FailureKind::Network),
     (
-        "EOF occurred in violation of protocol",
+        "eof occurred in violation of protocol",
         FailureKind::Network,
     ),
-    ("[WinError 10054]", FailureKind::Network),
-    ("[WinError 10060]", FailureKind::Network),
-    ("HTTP Error 500", FailureKind::Network),
-    ("HTTP Error 502", FailureKind::Network),
-    ("HTTP Error 503", FailureKind::Network),
-    ("HTTP Error 504", FailureKind::Network),
+    ("unexpected_eof_while_reading", FailureKind::Network),
+    ("wrong_version_number", FailureKind::Network),
+    ("certificate_verify_failed", FailureKind::Network),
+    ("sslerror", FailureKind::Network),
+    ("[winerror 10051]", FailureKind::Network),
+    ("[winerror 10053]", FailureKind::Network),
+    ("[winerror 10054]", FailureKind::Network),
+    ("[winerror 10060]", FailureKind::Network),
+    ("[winerror 10061]", FailureKind::Network),
+    ("[winerror 11001]", FailureKind::Network),
+    ("http error 408", FailureKind::Network),
+    ("http error 500", FailureKind::Network),
+    ("http error 502", FailureKind::Network),
+    ("http error 503", FailureKind::Network),
+    ("http error 504", FailureKind::Network),
+    ("http error 520", FailureKind::Network),
+    ("http error 521", FailureKind::Network),
+    ("http error 522", FailureKind::Network),
+    ("http error 523", FailureKind::Network),
+    ("http error 524", FailureKind::Network),
 ];
 
 pub(crate) fn classify(lines: &[String], code: Option<i32>, step: Step) -> FailureKind {
     if code.is_some_and(|code| DLL_EXIT_CODES.contains(&code.cast_unsigned())) {
         return FailureKind::ToolBroken;
     }
-    // The ERROR line is yt-dlp's verdict; warnings before it are context.
+    // The ERROR line (and any continuation lines under it) outranks warnings before it.
     let errors = lines.iter().filter(|line| line.starts_with("ERROR:"));
     let rest = lines.iter().filter(|line| !line.starts_with("ERROR:"));
     errors
@@ -74,17 +136,19 @@ pub(crate) fn classify(lines: &[String], code: Option<i32>, step: Step) -> Failu
 }
 
 fn kind_of(line: &str, step: Step) -> Option<FailureKind> {
-    if let Some(&(_, kind)) = PATTERNS.iter().find(|(pattern, _)| line.contains(pattern)) {
+    let lower = line.to_ascii_lowercase();
+    if let Some(&(_, kind)) = PATTERNS.iter().find(|(pattern, _)| lower.contains(pattern)) {
         return Some(kind);
     }
     // Refused while extracting, it's a bot filter; while downloading, the links went stale.
-    if line.contains("HTTP Error 403") {
+    if lower.contains("http error 403") || (lower.contains("access denied") && step == Step::Probe)
+    {
         return Some(match step {
             Step::Probe => FailureKind::BotWall,
             Step::Fetch | Step::Convert => FailureKind::Expired,
         });
     }
-    let unavailable_format = line.contains("Requested format is not available");
+    let unavailable_format = lower.contains("requested format is not available");
     (unavailable_format && step == Step::Probe).then_some(FailureKind::EngineOutdated)
 }
 
@@ -169,6 +233,72 @@ mod tests {
         for (line, expected) in cases {
             assert_eq!(kind(&[line], Step::Probe), expected, "{line}");
         }
+    }
+
+    #[test]
+    fn geo_drm_proxy_cookie_and_dpi_messages() {
+        let cases = [
+            (
+                "ERROR: [youtube] AAAAAAAAAAA: Video unavailable. The uploader has not made this \
+                 video available in your country",
+                FailureKind::GeoBlocked,
+            ),
+            (
+                "ERROR: [youtube] AAAAAAAAAAA: This video contains content from IOC, who has \
+                 blocked it in your country on copyright grounds",
+                FailureKind::GeoBlocked,
+            ),
+            (
+                "ERROR: [OlympicsReplay] best-of-slavomir-knazovicky: This video is not available \
+                 from your location due to geo restriction",
+                FailureKind::GeoBlocked,
+            ),
+            (
+                "ERROR: [generic] Unable to download webpage: HTTP Error 451: Unavailable For \
+                 Legal Reasons",
+                FailureKind::GeoBlocked,
+            ),
+            (
+                "ERROR: [netflix] 12345: This video is DRM protected",
+                FailureKind::DrmProtected,
+            ),
+            (
+                "ERROR: [youtube] AAAAAAAAAAA: Unable to download API page: Tunnel connection \
+                 failed: 407 Proxy Authentication Required",
+                FailureKind::ProxyError,
+            ),
+            (
+                "ERROR: [youtube] AAAAAAAAAAA: Unable to download webpage: Unable to connect to \
+                 proxy: [WinError 10061]",
+                FailureKind::ProxyError,
+            ),
+            (
+                "ERROR: Could not copy Chrome cookie database. See https://github.com/yt-dlp/yt-dlp/issues/7271",
+                FailureKind::NeedsLogin,
+            ),
+            (
+                "ERROR: [OlympicsReplay] clip: CurlError: Failed to perform, curl: (35) Recv \
+                 failure: Connection was reset",
+                FailureKind::Network,
+            ),
+            (
+                "ERROR: [youtube] AAAAAAAAAAA: SSLError(SSLEOFError(8, 'EOF: UNEXPECTED_EOF_WHILE_READING'))",
+                FailureKind::Network,
+            ),
+        ];
+        for (line, expected) in cases {
+            assert_eq!(kind(&[line], Step::Probe), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn multiline_geo_error_matches_even_with_custom_first_line() {
+        let lines = [
+            "ERROR: [OlympicsReplay] clip: Custom region message",
+            "This video is available in Germany, France.",
+            "You might want to use a VPN or a proxy server (with --proxy) to workaround.",
+        ];
+        assert_eq!(kind(&lines, Step::Probe), FailureKind::GeoBlocked);
     }
 
     #[test]

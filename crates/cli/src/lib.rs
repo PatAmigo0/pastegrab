@@ -43,7 +43,7 @@ impl View for TermView {
             } => {
                 note(id, format_args!("{title}: no plan, {reason}"));
             }
-            ViewUpdate::Finished { id, file } => {
+            ViewUpdate::Finished { id, file, .. } => {
                 let _ = writeln!(io::stdout().lock(), "{}", file.display());
                 note(id, format_args!("done"));
             }

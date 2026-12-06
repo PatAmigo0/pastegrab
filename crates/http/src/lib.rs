@@ -13,6 +13,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use pastegrab_app::network::SharedNetwork;
 use pastegrab_app::ports::{
     FetchRequest, Fetcher, Phase, Progress, ProgressSink, Resolved, Resolver, Source,
 };
@@ -22,8 +23,9 @@ use pastegrab_domain::link::{Link, LinkKind};
 use pastegrab_domain::media::{
     AudioCodec, AudioStream, Format, MediaInfo, Protocol, VideoCodec, VideoStream,
 };
+use pastegrab_domain::network::redact_secrets;
 use ureq::http::Response;
-use ureq::{Agent, ResponseExt};
+use ureq::{Agent, Proxy, ResponseExt};
 
 use magic::{Media, SNIFF_LEN};
 
@@ -34,14 +36,24 @@ const SPLIT_FROM: u64 = 8 * 1024 * 1024;
 const CONNECTIONS: usize = 4;
 
 /// Media files served as they are.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Direct {
     agent: Agent,
+    network: SharedNetwork,
     connections: usize,
     split_from: u64,
 }
 
 impl Direct {
+    /// Uses live proxy settings from `network`.
+    #[must_use]
+    pub fn with_network(network: SharedNetwork) -> Self {
+        Self {
+            network,
+            ..Self::default()
+        }
+    }
+
     /// Fetches files from `split_from` bytes up over `connections` connections.
     #[must_use]
     pub const fn split_above(mut self, connections: usize, split_from: u64) -> Self {
@@ -49,35 +61,54 @@ impl Direct {
         self.split_from = split_from;
         self
     }
+
+    fn agent(&self) -> Result<Agent, Failure> {
+        let proxy = self.network.effective().proxy;
+        if let Some(url) = proxy.url().filter(|u| u.is_http()) {
+            let parsed = Proxy::new(url.as_str()).map_err(|e| {
+                Failure::new(FailureKind::ProxyError, redact_secrets(&e.to_string()))
+            })?;
+            return Ok(build_agent(Some(parsed)));
+        }
+        if proxy.is_direct() {
+            return Ok(build_agent(None));
+        }
+        Ok(self.agent.clone())
+    }
 }
 
 impl Default for Direct {
     fn default() -> Self {
-        let agent = Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(20)))
-            .timeout_recv_response(Some(Duration::from_secs(30)))
-            .timeout_per_read(Some(Duration::from_secs(30)))
-            .max_idle_connections_per_host(CONNECTIONS)
-            .user_agent(concat!("pastegrab/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .into();
         Self {
-            agent,
+            agent: build_agent(None),
+            network: SharedNetwork::default(),
             connections: CONNECTIONS,
             split_from: SPLIT_FROM,
         }
     }
 }
 
+fn build_agent(proxy: Option<Proxy>) -> Agent {
+    Agent::config_builder()
+        .proxy(proxy)
+        .timeout_connect(Some(Duration::from_secs(20)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_per_read(Some(Duration::from_secs(30)))
+        .max_idle_connections_per_host(CONNECTIONS)
+        .user_agent(concat!("pastegrab/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into()
+}
+
 impl Resolver for Direct {
     fn accepts(&self, link: &Link) -> bool {
-        link.kind == LinkKind::DirectMedia
+        link.kind == LinkKind::DirectMedia && !self.network.effective().proxy.is_socks()
     }
 
     fn resolve(&self, link: &Link, _: &Path, _: bool, _: &Cancel) -> Result<Resolved, Failure> {
         let url = link.url.as_str();
-        let mut response = self
-            .agent
+        let agent = self.agent()?;
+        let mut response = agent
             .get(url)
             .header("Range", "bytes=0-1023")
             .call()
@@ -118,8 +149,8 @@ impl Fetcher for Direct {
         fs::create_dir_all(work).map_err(|e| io_failure(&e, "creating the work folder"))?;
         let name = format!("download.{}", extension(url));
         let part = work.join(format!("{name}.part"));
-        let mut response = self
-            .agent
+        let agent = self.agent()?;
+        let mut response = agent
             .get(url)
             .header("Range", "bytes=0-")
             .call()
@@ -134,7 +165,7 @@ impl Fetcher for Direct {
         magic::sniff(&head[..read]).ok_or_else(not_media)?;
         if let Some(total) = total.filter(|&total| partial && total >= self.split_from) {
             let split = split::Split {
-                agent: &self.agent,
+                agent: &agent,
                 url: &resolved_url,
                 file: &part,
                 total,
@@ -305,8 +336,12 @@ fn not_media() -> Failure {
 #[expect(clippy::needless_pass_by_value, reason = "used with map_err")]
 pub(crate) fn request_failure(e: ureq::Error) -> Failure {
     let kind = match &e {
-        ureq::Error::StatusCode(401 | 403 | 404 | 410) => FailureKind::Unavailable,
+        ureq::Error::StatusCode(401) => FailureKind::NeedsLogin,
+        ureq::Error::StatusCode(403) => FailureKind::BotWall,
+        ureq::Error::StatusCode(404 | 410) => FailureKind::Unavailable,
+        ureq::Error::StatusCode(407) | ureq::Error::InvalidProxyUrl => FailureKind::ProxyError,
         ureq::Error::StatusCode(429) => FailureKind::BotCheck,
+        ureq::Error::StatusCode(451) => FailureKind::GeoBlocked,
         ureq::Error::StatusCode(500..=599)
         | ureq::Error::Timeout(_)
         | ureq::Error::HostNotFound
@@ -314,7 +349,7 @@ pub(crate) fn request_failure(e: ureq::Error) -> Failure {
         | ureq::Error::Io(_) => FailureKind::Network,
         _ => FailureKind::Internal,
     };
-    Failure::new(kind, e.to_string())
+    Failure::new(kind, redact_secrets(&e.to_string()))
 }
 
 pub(crate) fn io_failure(e: &io::Error, doing: &str) -> Failure {

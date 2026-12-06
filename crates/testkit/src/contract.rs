@@ -17,6 +17,7 @@ use std::time::Duration;
 use pastegrab_app::Cancel;
 use pastegrab_app::ports::{Choices, Files, Lines, ProcSpec, ProcessRunner, SettingsStore};
 use pastegrab_domain::job::FailureKind;
+use pastegrab_domain::network::{BrowserChoice, ProxyMode, ProxyUrl};
 use pastegrab_domain::profile::{HeightCap, ProfileKind};
 
 /// `place` moves without ever replacing, and `remove_tree` takes a folder and everything in it.
@@ -63,6 +64,14 @@ pub fn settings(store: &dyn SettingsStore) {
         close_to_tray: Some(true),
         max_height: Some(HeightCap::AtMost(1080)),
         downloads: Some(3),
+        proxy: Some(ProxyMode::Manual(
+            ProxyUrl::parse("http://127.0.0.1:8080").expect("proxy"),
+        )),
+        browser: Some(BrowserChoice::Auto),
+        auto_update: Some(false),
+        update_notifications: Some(false),
+        telemetry: Some(false),
+        last_version: Some("0.4.0".into()),
     };
     store.save(&first).expect("a save");
     assert_eq!(store.load(), Some(first));
@@ -74,6 +83,12 @@ pub fn settings(store: &dyn SettingsStore) {
         close_to_tray: None,
         max_height: Some(HeightCap::Unlimited),
         downloads: None,
+        proxy: Some(ProxyMode::Direct),
+        browser: None,
+        auto_update: None,
+        update_notifications: None,
+        telemetry: None,
+        last_version: None,
     };
     store.save(&second).expect("a second save");
     assert_eq!(store.load(), Some(second));

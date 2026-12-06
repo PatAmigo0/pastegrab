@@ -16,12 +16,23 @@ pub struct WinView {
     window: AtomicUsize,
     updates: Mutex<Vec<ViewUpdate>>,
     progress: Mutex<Vec<(JobId, Phase, Progress)>>,
+    staged_update: Mutex<Option<String>>,
     posted: AtomicBool,
 }
 
-pub(super) type Drained = (Vec<ViewUpdate>, Vec<(JobId, Phase, Progress)>);
+pub(super) type Drained = (
+    Vec<ViewUpdate>,
+    Vec<(JobId, Phase, Progress)>,
+    Option<String>,
+);
 
 impl WinView {
+    /// Announces that a newer version was staged in the background and is ready to restart into.
+    pub fn notify_update_ready(&self, version: String) {
+        *lock(&self.staged_update) = Some(version);
+        self.wake();
+    }
+
     pub(super) fn attach(&self, window: HWND) {
         self.window.store(window.0.addr(), Ordering::Release);
         self.wake();
@@ -31,7 +42,8 @@ impl WinView {
         self.posted.store(false, Ordering::Release);
         let updates = std::mem::take(&mut *lock(&self.updates));
         let progress = std::mem::take(&mut *lock(&self.progress));
-        (updates, progress)
+        let staged = lock(&self.staged_update).take();
+        (updates, progress, staged)
     }
 
     fn wake(&self) {

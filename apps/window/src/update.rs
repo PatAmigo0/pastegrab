@@ -10,8 +10,9 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use pastegrab_app::network::SharedNetwork;
 use pastegrab_deploy::launch;
-use pastegrab_deploy::updater::{AppUpdate, Releases};
+use pastegrab_deploy::updater::{AppUpdate, Outcome as DeployOutcome, Releases};
 use pastegrab_http::Downloads;
 use pastegrab_update::Version;
 use pastegrab_win32::{UpdateControl, UpdateInfo, UpdateState};
@@ -27,9 +28,16 @@ const SIGNATURE_LIMIT: u64 = 4 * 1024;
 static CHECK_LOCK: Mutex<()> = Mutex::new(());
 
 /// Checks for a newer release on its own thread, unless the last check was within a day.
-pub fn start(data: PathBuf) {
+/// Calls `on_staged` with the new version string when a release is staged and ready to restart.
+pub fn start(
+    data: PathBuf,
+    network: SharedNetwork,
+    on_staged: impl FnOnce(String) + Send + 'static,
+) {
     let _ = thread::Builder::new().name("update".into()).spawn(move || {
-        let _ = check_inner(&data, false);
+        if let Some(version) = check_inner(&data, &network, false).staged {
+            on_staged(version.to_string());
+        }
     });
 }
 
@@ -51,6 +59,7 @@ pub fn relaunch() -> Result<(), String> {
 /// Update status and manual check adapter for the Settings dialog.
 pub struct AppUpdater {
     data: PathBuf,
+    network: SharedNetwork,
     current: String,
     installed: Option<Version>,
     exe: Option<PathBuf>,
@@ -60,7 +69,7 @@ pub struct AppUpdater {
 impl AppUpdater {
     /// Builds an updater pointing at `data` and the running executable's install root.
     #[must_use]
-    pub fn new(data: PathBuf) -> Self {
+    pub fn new(data: PathBuf, network: SharedNetwork) -> Self {
         let current = env!("CARGO_PKG_VERSION").to_owned();
         let installed = current.parse::<Version>().ok();
         let exe = env::current_exe().ok();
@@ -70,11 +79,19 @@ impl AppUpdater {
             .map(Path::to_path_buf);
         Self {
             data,
+            network,
             current,
             installed,
             exe,
             root,
         }
+    }
+
+    /// Version already staged on disk waiting for restart, if any.
+    #[must_use]
+    pub fn staged_version(&self) -> Option<String> {
+        let (root, installed) = (self.root.as_deref()?, self.installed?);
+        find_staged(root, installed).map(|(ver, _)| ver.to_string())
     }
 }
 
@@ -110,16 +127,21 @@ impl UpdateControl for AppUpdater {
     }
 
     fn check(&self) -> UpdateInfo {
-        let ok = check_inner(&self.data, true);
+        let result = check_inner(&self.data, &self.network, true);
         let mut info = self.status();
-        if !ok && info.state != UpdateState::NotInstalled && info.staged.is_none() {
+        if !result.ok && info.state != UpdateState::NotInstalled && info.staged.is_none() {
             info.state = UpdateState::Failed;
         }
         info
     }
 }
 
-fn check_inner(data: &Path, force: bool) -> bool {
+struct CheckResult {
+    ok: bool,
+    staged: Option<Version>,
+}
+
+fn check_inner(data: &Path, network: &SharedNetwork, force: bool) -> CheckResult {
     let _guard = CHECK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let stamp = data.join("update-checked");
     let recent = fs::metadata(&stamp)
@@ -129,17 +151,26 @@ fn check_inner(data: &Path, force: bool) -> bool {
         env::current_exe(),
         env!("CARGO_PKG_VERSION").parse::<Version>(),
     ) else {
-        return false;
+        return CheckResult {
+            ok: false,
+            staged: None,
+        };
     };
     // A copy outside an install, such as a build folder, never updates itself.
     let Some(root) = launch::root_of(&exe) else {
-        return false;
+        return CheckResult {
+            ok: false,
+            staged: None,
+        };
     };
     if !force && recent {
-        return true;
+        return CheckResult {
+            ok: true,
+            staged: None,
+        };
     }
     let releases = GitHub {
-        downloads: Downloads::default(),
+        downloads: Downloads::with_network(network.clone()),
         // The lab points this at a test release; the signature check still applies.
         base: env::var("PASTEGRAB_RELEASES").unwrap_or_else(|_| RELEASES.to_owned()),
     };
@@ -162,7 +193,20 @@ fn check_inner(data: &Path, force: bool) -> bool {
         let _ = fs::write(&stamp, &line);
     }
     let _ = fs::write(data.join("update-last.txt"), line);
-    outcome.is_ok()
+    match outcome {
+        Ok(DeployOutcome::Staged(v) | DeployOutcome::Waiting(v)) => CheckResult {
+            ok: true,
+            staged: Some(v),
+        },
+        Ok(DeployOutcome::UpToDate) => CheckResult {
+            ok: true,
+            staged: None,
+        },
+        Err(_) => CheckResult {
+            ok: false,
+            staged: None,
+        },
+    }
 }
 
 fn read_checked(data: &Path) -> Option<u64> {

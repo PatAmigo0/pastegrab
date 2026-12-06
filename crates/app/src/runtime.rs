@@ -151,6 +151,7 @@ impl Runner {
                     let _ = store.save(&choices);
                 }
             }
+            Effect::Network(config) => self.ports.network.set(config),
             Effect::Stop(id) => {
                 if let Some((start, cancel)) = self.running.remove(&id) {
                     cancel.cancel();

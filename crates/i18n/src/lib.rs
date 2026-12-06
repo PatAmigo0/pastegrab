@@ -30,7 +30,7 @@ pub struct Strings {
     pub columns: Columns,
     /// The job list's right-click menu.
     pub menu: Menu,
-    /// Inline buttons on a finished row.
+    /// Inline buttons on rows.
     pub row_actions: RowActions,
     /// A paste without a link.
     pub no_links: &'static str,
@@ -40,12 +40,24 @@ pub struct Strings {
     pub profile_details: [&'static str; 6],
     /// A job's state.
     pub states: States,
-    /// Why a job stopped, one line each.
+    /// Hint on the second line of a row waiting for the download button.
+    pub ready_hint: &'static str,
+    /// Short failure titles, one line each.
     pub failures: Failures,
+    /// Short actionable hints on the second line of failed rows.
+    pub failure_hints: Failures,
+    /// The failure details («Почему?») dialog.
+    pub failure_dialog: FailureDialog,
+    /// Fragment inputs on the preview card.
+    pub fragment: Fragment,
+    /// Update-ready and just-updated banners.
+    pub banner: Banner,
     /// Why the chosen profile finds nothing in this source.
     pub no_plan: NoPlan,
-    /// "about 1.8 GB" from bytes.
+    /// "about 1.8 GB" from estimated bytes.
     pub size: fn(u64) -> String,
+    /// "1.8 GB" from exact bytes on disk.
+    pub exact_size: fn(u64) -> String,
     /// "2.1 MB/s" from bytes per second.
     pub speed: fn(u64) -> String,
     /// "2:41:04" from seconds.
@@ -86,20 +98,66 @@ pub struct Tray {
 pub struct SettingsDialog {
     /// The dialog window title.
     pub title: &'static str,
+    /// Tab titles in order: general, network, updates.
+    pub tabs: [&'static str; 3],
     /// Checkbox for automatic clipboard link pickup on window focus.
     pub clipboard: &'static str,
     /// Checkbox for hiding the window to the tray instead of exiting.
     pub close_to_tray: &'static str,
+    /// Checkbox for anonymized hardware telemetry (OS, CPU, GPU).
+    pub telemetry: &'static str,
     /// Label before the default video height cap dropdown.
     pub quality: &'static str,
     /// Choices in the quality dropdown: auto, 480p, 720p, 1080p, unlimited.
     pub qualities: [&'static str; 5],
     /// Label before the parallel downloads dropdown.
     pub downloads: &'static str,
+    /// Group heading for network, proxy and browser login.
+    pub network_heading: &'static str,
+    /// Label before the proxy mode dropdown.
+    pub proxy_mode: &'static str,
+    /// Choices in the proxy mode dropdown: system, direct, manual.
+    pub proxy_modes: [&'static str; 3],
+    /// Label before the manual proxy address input.
+    pub proxy_address: &'static str,
+    /// Cue banner inside the proxy address input.
+    pub proxy_hint: &'static str,
+    /// Status line when Windows system proxy is active.
+    pub proxy_system_active: fn(&str) -> String,
+    /// Status line when no Windows system proxy is set.
+    pub proxy_system_none: &'static str,
+    /// Status line when direct mode is selected.
+    pub proxy_direct_note: &'static str,
+    /// Hint shown when a SOCKS proxy is entered.
+    pub proxy_socks_note: &'static str,
+    /// Hint shown when an HTTP/HTTPS proxy is entered.
+    pub proxy_http_note: &'static str,
+    /// Validation error when manual proxy text cannot be parsed.
+    pub proxy_invalid: &'static str,
+    /// Label before the browser cookies dropdown.
+    pub browser: &'static str,
+    /// Option that disables reading browser cookies.
+    pub browser_none: &'static str,
+    /// Option that automatically picks the default detected browser.
+    pub browser_auto: &'static str,
+    /// Auto option when a default browser name was detected.
+    pub browser_auto_named: fn(&str) -> String,
+    /// Suffix marking the OS default browser in the dropdown.
+    pub browser_default_tag: fn(&str) -> String,
+    /// Note shown when no supported browser profiles were found on the PC.
+    pub browser_none_found: &'static str,
+    /// Short explanation under the browser dropdown.
+    pub browser_note: &'static str,
     /// Group heading for updates.
     pub updates_heading: &'static str,
+    /// Checkbox for daily automatic update checks.
+    pub auto_update: &'static str,
+    /// Checkbox for update sound, Windows notification and banner.
+    pub update_notifications: &'static str,
     /// Current version line from the version string.
     pub version: fn(&str) -> String,
+    /// Current version line marked outdated when a newer version is available.
+    pub version_outdated: fn(&str) -> String,
     /// Last update check line from a formatted timestamp or fallback.
     pub last_checked: fn(&str) -> String,
     /// Last downloaded/installed update line from a formatted timestamp or fallback.
@@ -137,12 +195,81 @@ pub struct Tutorial {
     pub step: fn(usize, usize) -> String,
     /// The five steps, in order.
     pub steps: [&'static str; 5],
+    /// Moves to the previous step.
+    pub back: &'static str,
     /// Moves to the next step.
     pub next: &'static str,
     /// Closes the guide from the last step.
     pub done: &'static str,
     /// Closes the guide from any step.
     pub skip: &'static str,
+}
+
+/// Text for the «Почему не скачалось» details dialog.
+#[derive(Debug)]
+pub struct FailureDialog {
+    /// Window title.
+    pub title: &'static str,
+    /// Detailed plain-language advice for each failure kind.
+    pub advice: Failures,
+    /// Allowed countries line when yt-dlp reports geo-restriction targets.
+    pub available_in: fn(&str) -> String,
+    /// Label above the scrubbed technical log box.
+    pub details_heading: &'static str,
+    /// Retries the failed job.
+    pub retry: &'static str,
+    /// Opens Settings to adjust proxy or browser cookies.
+    pub settings: &'static str,
+    /// Copies the scrubbed diagnostic report to the clipboard.
+    pub copy_report: &'static str,
+    /// Confirmation shown after copying the report.
+    pub copied: &'static str,
+    /// Closes the dialog.
+    pub close: &'static str,
+}
+
+/// Text for the preview card's fragment timecode inputs.
+#[derive(Debug)]
+pub struct Fragment {
+    /// Label before the inputs.
+    pub label: &'static str,
+    /// Label before the start input.
+    pub from: &'static str,
+    /// Label before the end input.
+    pub to: &'static str,
+    /// Placeholder timecode.
+    pub hint: &'static str,
+    /// Note when both inputs are empty.
+    pub whole: &'static str,
+    /// Note showing the selected fragment length.
+    pub range_len: fn(&str) -> String,
+    /// Note when the entered range is invalid.
+    pub invalid: &'static str,
+}
+
+/// Text for in-window update banners and the "What's new" notice.
+#[derive(Debug)]
+pub struct Banner {
+    /// Shown when a newer version is staged and ready to restart into.
+    pub update_ready: fn(&str) -> String,
+    /// Button that restarts into the staged update.
+    pub update_now: &'static str,
+    /// Dismisses the update-ready banner until next start.
+    pub later: &'static str,
+    /// Shown once after the app starts on a newly updated version.
+    pub just_updated: fn(&str) -> String,
+    /// Opens the release highlights dialog.
+    pub whats_new: &'static str,
+    /// Dismisses the just-updated banner.
+    pub dismiss: &'static str,
+    /// Title of the release highlights dialog.
+    pub whats_new_title: fn(&str) -> String,
+    /// Plain-language bullet list of changes in this version.
+    pub whats_new_body: &'static str,
+    /// Compact version label in the main window footer.
+    pub version_badge: fn(&str) -> String,
+    /// Compact version label marked outdated in the main window footer.
+    pub version_badge_outdated: fn(&str) -> String,
 }
 
 /// The uninstaller's text.
@@ -167,6 +294,10 @@ pub struct Notices {
     pub done: &'static str,
     /// The job stopped with a failure, whose line follows the title.
     pub failed: &'static str,
+    /// Small Windows notification title when a newer version is available.
+    pub update_title: &'static str,
+    /// Small Windows notification body from the new version string.
+    pub update_body: fn(&str) -> String,
 }
 
 /// The installer's text.
@@ -257,17 +388,23 @@ pub struct Menu {
     pub show_in_folder: &'static str,
     /// Starts a failed or cancelled job again.
     pub retry: &'static str,
+    /// Opens the failure details dialog.
+    pub details: &'static str,
     /// Stops a job.
     pub cancel: &'static str,
 }
 
-/// Inline buttons on a finished row.
+/// Inline buttons on rows.
 #[derive(Debug)]
 pub struct RowActions {
     /// Opens the finished file.
     pub open: &'static str,
     /// Opens the folder with the file selected.
     pub folder: &'static str,
+    /// Retries a failed or cancelled job.
+    pub retry: &'static str,
+    /// Opens the failure explanation dialog.
+    pub why: &'static str,
 }
 
 /// A job's state as one word or two.
@@ -305,6 +442,9 @@ pub struct Failures {
     pub bot_check: &'static str,
     pub needs_login: &'static str,
     pub unavailable: &'static str,
+    pub geo_blocked: &'static str,
+    pub drm_protected: &'static str,
+    pub proxy_error: &'static str,
     pub not_started: &'static str,
     pub unsupported: &'static str,
     pub expired: &'static str,

@@ -1,5 +1,5 @@
-//! The job list's custom painting, inline actions and row fades. The list still hands Narrator
-//! the plain text.
+//! Two-line job list custom painting, inline actions and row fades. The list still hands Narrator
+//! plain text via `LVN_GETDISPINFOW`.
 
 use std::cell::{Cell, RefCell};
 
@@ -17,12 +17,12 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::{
-    CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDDS_SUBITEM, CDRF_DODEFAULT, CDRF_NEWFONT,
-    CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYSUBITEMDRAW, CDRF_SKIPDEFAULT, CloseThemeData,
-    DrawThemeBackground, GetThemeBackgroundContentRect, HIMAGELIST, HTHEME, ILC_COLOR32,
-    ImageList_Create, ImageList_Destroy, LVIR_BOUNDS, LVIS_SELECTED, LVM_GETITEMSTATE,
-    LVM_GETSUBITEMRECT, LVM_REDRAWITEMS, LVM_SETIMAGELIST, LVSIL_SMALL, NMLVCUSTOMDRAW,
-    OpenThemeData, PBFS_NORMAL, PP_BAR, PP_FILL,
+    CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDDS_SUBITEM, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW,
+    CDRF_NOTIFYSUBITEMDRAW, CDRF_SKIPDEFAULT, CloseThemeData, DrawThemeBackground,
+    GetThemeBackgroundContentRect, HIMAGELIST, HTHEME, ILC_COLOR32, ImageList_Create,
+    ImageList_Destroy, LVIR_BOUNDS, LVIS_SELECTED, LVM_GETITEMSTATE, LVM_GETSUBITEMRECT,
+    LVM_REDRAWITEMS, LVM_SETIMAGELIST, LVSIL_SMALL, NMLVCUSTOMDRAW, OpenThemeData, PBFS_NORMAL,
+    PP_BAR, PP_FILL,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -32,12 +32,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use super::fade::animations_on;
-use crate::cell::{self, Rect, RowAction, scale};
+use crate::cell::{self, ButtonWidths, Rect, RowAction, scale};
 use crate::{motion, text};
 
 const STATE_COLUMN: i32 = 1;
 /// Red 160, green and blue 40: muted, and 7:1 against white.
-const FAILURE_RED: COLORREF = COLORREF(0x0028_28A0);
+const FAILURE_RED: u32 = 0x0028_28A0;
+/// Muted forest green (RGB 22, 118, 56): 5.5:1 against white.
+const SUCCESS_GREEN: u32 = 0x0038_7616;
+/// Secondary metadata text (RGB 96, 96, 96): 6.3:1 against white.
+const MUTED_TEXT: u32 = 0x0060_6060;
+/// Subtle row bottom divider (RGB 230, 230, 230).
+const ROW_DIVIDER: u32 = 0x00E6_E6E6;
 /// The row-fade timer on the owner window.
 pub(super) const TIMER: usize = 2;
 const STEP_MS: u32 = 15;
@@ -168,12 +174,12 @@ impl Drop for ProgressTheme {
     }
 }
 
-/// An empty 1-px image list that sets the list view's row height at the current DPI.
+/// An empty 1-px image list that sets the two-line row height at the current DPI.
 pub(super) struct RowHeight(HIMAGELIST);
 
 impl RowHeight {
     pub(super) fn apply(list: HWND, dpi: i32) -> Option<Self> {
-        let height = scale(28, dpi).max(1);
+        let height = scale(54, dpi).max(1);
         // SAFETY: `LVS_SHAREIMAGELISTS` keeps the list view from destroying this handle, so
         // `Drop` owns it alone.
         let handle = unsafe { ImageList_Create(1, height, ILC_COLOR32, 1, 0) };
@@ -200,20 +206,24 @@ impl Drop for RowHeight {
     }
 }
 
-/// Pixel widths of the finished-row button labels in `font`.
-pub(super) fn measure_buttons(list: HWND, font: HFONT) -> (i32, i32) {
+/// Pixel widths of all inline row button labels in `font`.
+pub(super) fn measure_buttons(list: HWND, font: HFONT) -> ButtonWidths {
     // SAFETY: the DC is restored and released before returning.
     unsafe {
         let dc = GetDC(Some(list));
         if dc.is_invalid() {
-            return (64, 48);
+            return ButtonWidths::default();
         }
         let prev = SelectObject(dc, font.into());
-        let open = text_width(dc, RU.row_actions.open);
-        let folder = text_width(dc, RU.row_actions.folder);
+        let widths = ButtonWidths {
+            open: text_width(dc, RU.row_actions.open),
+            folder: text_width(dc, RU.row_actions.folder),
+            retry: text_width(dc, RU.row_actions.retry),
+            why: text_width(dc, RU.row_actions.why),
+        };
         SelectObject(dc, prev);
         ReleaseDC(Some(list), dc);
-        (open, folder)
+        widths
     }
 }
 
@@ -235,18 +245,10 @@ pub(super) fn hit(
     index: usize,
     point: POINT,
     dpi: i32,
-    button_widths: (i32, i32),
+    widths: ButtonWidths,
 ) -> Option<RowAction> {
-    let rect = cell(list, index)?;
-    cell::hit(
-        row,
-        from_win(rect),
-        point.x,
-        point.y,
-        dpi,
-        button_widths.0,
-        button_widths.1,
-    )
+    let rect = cell(list, index, STATE_COLUMN)?;
+    cell::hit(row, from_win(rect), point.x, point.y, dpi, widths)
 }
 
 /// Cached visual state passed into every row repaint.
@@ -256,7 +258,9 @@ pub(super) struct PaintContext<'a> {
     pub(super) theme: Option<&'a ProgressTheme>,
     pub(super) high_contrast: bool,
     pub(super) dpi: i32,
-    pub(super) button_widths: (i32, i32),
+    pub(super) normal: HFONT,
+    pub(super) bold: HFONT,
+    pub(super) button_widths: ButtonWidths,
 }
 
 /// Answers the list's custom draw notification.
@@ -281,18 +285,7 @@ fn subitem(list: HWND, draw: &mut NMLVCUSTOMDRAW, ctx: &PaintContext<'_>) -> u32
     };
     let (row_alpha, buttons_alpha) = ctx.fades.alphas(row.id);
     let selected = is_selected(list, index);
-    let (back, fore) = colors(list, selected);
-    if draw.iSubItem == 0 {
-        if row_alpha < u8::MAX {
-            draw.clrText = COLORREF(motion::blend(sys_color(back), sys_color(fore), row_alpha));
-            return CDRF_NEWFONT;
-        }
-        return CDRF_DODEFAULT;
-    }
-    if draw.iSubItem != STATE_COLUMN {
-        return CDRF_DODEFAULT;
-    }
-    let Some(rect) = cell(list, index) else {
+    let Some(rect) = cell(list, index, draw.iSubItem) else {
         return CDRF_DODEFAULT;
     };
     let canvas = Canvas {
@@ -301,11 +294,21 @@ fn subitem(list: HWND, draw: &mut NMLVCUSTOMDRAW, ctx: &PaintContext<'_>) -> u32
         theme: ctx.theme.map(ProgressTheme::handle),
         high_contrast: ctx.high_contrast,
         dpi: ctx.dpi,
+        normal: ctx.normal,
+        bold: ctx.bold,
     };
+    if draw.iSubItem == 0 {
+        canvas.title_cell(list, row, selected, row_alpha);
+        return CDRF_SKIPDEFAULT;
+    }
+    if draw.iSubItem != STATE_COLUMN {
+        return CDRF_DODEFAULT;
+    }
     if !row.state.is_over() {
         canvas.cancellable(
             list,
             &text::state(row, &RU),
+            text::state_subline(row, &RU).as_deref(),
             row.permille(),
             selected,
             row_alpha,
@@ -315,7 +318,8 @@ fn subitem(list: HWND, draw: &mut NMLVCUSTOMDRAW, ctx: &PaintContext<'_>) -> u32
     if row.state == JobState::Done && row.file.is_some() {
         canvas.done(
             list,
-            &text::state(row, &RU),
+            &format!("✓ {}", text::state(row, &RU)),
+            text::state_subline(row, &RU).as_deref(),
             selected,
             row_alpha,
             buttons_alpha.min(row_alpha),
@@ -324,41 +328,122 @@ fn subitem(list: HWND, draw: &mut NMLVCUSTOMDRAW, ctx: &PaintContext<'_>) -> u32
         return CDRF_SKIPDEFAULT;
     }
     if matches!(row.state, JobState::Failed(_)) {
-        let target = if !selected && !ctx.high_contrast {
-            FAILURE_RED.0
-        } else {
-            sys_color(fore)
-        };
-        let color = if row_alpha < u8::MAX {
-            motion::blend(sys_color(back), target, row_alpha)
-        } else {
-            target
-        };
-        draw.clrText = COLORREF(color);
-        return CDRF_NEWFONT;
+        canvas.failed(
+            list,
+            &text::state(row, &RU),
+            text::state_subline(row, &RU).as_deref(),
+            selected,
+            row_alpha,
+            ctx.button_widths,
+        );
+        return CDRF_SKIPDEFAULT;
     }
-    if row_alpha < u8::MAX {
-        draw.clrText = COLORREF(motion::blend(sys_color(back), sys_color(fore), row_alpha));
-        return CDRF_NEWFONT;
+    if row.state == JobState::Cancelled {
+        canvas.cancelled(
+            list,
+            &text::state(row, &RU),
+            selected,
+            row_alpha,
+            ctx.button_widths,
+        );
+        return CDRF_SKIPDEFAULT;
     }
     CDRF_DODEFAULT
 }
 
-/// One cell of the state column and the context to draw it in.
+/// One cell of the job list and the context to draw it in.
 struct Canvas {
     hdc: HDC,
     cell: RECT,
     theme: Option<HTHEME>,
     high_contrast: bool,
     dpi: i32,
+    normal: HFONT,
+    bold: HFONT,
 }
 
 impl Canvas {
-    fn cancellable(&self, list: HWND, state: &str, share: Option<u16>, selected: bool, alpha: u8) {
+    fn fill_cell(&self, back: SYS_COLOR_INDEX, selected: bool) {
+        // SAFETY: `self.hdc` is valid for this notification and rects outlive the calls.
+        unsafe {
+            FillRect(self.hdc, &raw const self.cell, GetSysColorBrush(back));
+            if !selected && !self.high_contrast && self.cell.bottom > self.cell.top {
+                let line = RECT {
+                    left: self.cell.left,
+                    top: self.cell.bottom - 1,
+                    right: self.cell.right,
+                    bottom: self.cell.bottom,
+                };
+                let brush = CreateSolidBrush(COLORREF(ROW_DIVIDER));
+                FillRect(self.hdc, &raw const line, brush);
+                let _ = DeleteObject(brush.into());
+            }
+        }
+    }
+
+    fn muted_color(&self, fore: u32, selected: bool) -> u32 {
+        if selected || self.high_contrast {
+            fore
+        } else {
+            MUTED_TEXT
+        }
+    }
+
+    fn title_cell(&self, list: HWND, row: &Row, selected: bool, alpha: u8) {
         let (back, fore) = colors(list, selected);
         let (bg, fg) = (sys_color(back), sys_color(fore));
+        let sub_fg = self.muted_color(fg, selected);
+        self.fill_cell(back, selected);
+        let pad = scale(10, self.dpi);
+        let area = Rect {
+            left: self.cell.left + pad,
+            top: self.cell.top,
+            right: (self.cell.right - pad).max(self.cell.left + pad),
+            bottom: self.cell.bottom,
+        };
+        let (r1, r2) = cell::two_lines(area, self.dpi);
+        let (mut line1, mut line2) = (to_win(r1), to_win(r2));
+        let title = text::row_title(row);
+        let subtitle = text::row_subtitle(row, &RU);
+        // SAFETY: `self.hdc` and both fonts outlive this paint notification.
+        unsafe {
+            SetBkMode(self.hdc, TRANSPARENT);
+            let prev = SelectObject(self.hdc, self.bold.into());
+            SetTextColor(self.hdc, COLORREF(motion::blend(bg, fg, alpha)));
+            draw_text(
+                self.hdc,
+                &title,
+                &mut line1,
+                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            SelectObject(self.hdc, self.normal.into());
+            SetTextColor(self.hdc, COLORREF(motion::blend(bg, sub_fg, alpha)));
+            draw_text(
+                self.hdc,
+                &subtitle,
+                &mut line2,
+                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            SelectObject(self.hdc, prev);
+        }
+    }
+
+    fn cancellable(
+        &self,
+        list: HWND,
+        state: &str,
+        subline: Option<&str>,
+        share: Option<u16>,
+        selected: bool,
+        alpha: u8,
+    ) {
+        let (back, fore) = colors(list, selected);
+        let (bg, fg) = (sys_color(back), sys_color(fore));
+        let sub_fg = self.muted_color(fg, selected);
+        self.fill_cell(back, selected);
         let layout = cell::cancel_layout(from_win(self.cell), self.dpi, share.is_some());
-        let mut label = to_win(layout.label);
+        let mut line1 = to_win(layout.line1);
+        let mut line2 = to_win(layout.line2);
         let mut cancel = to_win(layout.cancel);
         let mut cross = [CANCEL_UNIT];
         let cross_target = if selected || self.high_contrast {
@@ -366,21 +451,28 @@ impl Canvas {
         } else {
             sys_color(COLOR_GRAYTEXT)
         };
-        // SAFETY: the list's device context is valid for this notification; the rectangles and
-        // the text outlive the calls.
+        // SAFETY: `self.hdc` and fonts outlive this notification; rectangles outlive the calls.
         unsafe {
-            FillRect(self.hdc, &raw const self.cell, GetSysColorBrush(back));
-            if let (Some(bar), Some(share)) = (layout.bar, share) {
-                self.bar(to_win(bar), share);
-            }
             SetBkMode(self.hdc, TRANSPARENT);
+            let prev = SelectObject(self.hdc, self.normal.into());
             SetTextColor(self.hdc, COLORREF(motion::blend(bg, fg, alpha)));
             draw_text(
                 self.hdc,
                 state,
-                &mut label,
+                &mut line1,
                 DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
+            if let (Some(bar), Some(share)) = (layout.bar, share) {
+                self.bar(to_win(bar), share);
+            } else if let Some(sub) = subline {
+                SetTextColor(self.hdc, COLORREF(motion::blend(bg, sub_fg, alpha)));
+                draw_text(
+                    self.hdc,
+                    sub,
+                    &mut line2,
+                    DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            }
             SetTextColor(self.hdc, COLORREF(motion::blend(bg, cross_target, alpha)));
             DrawTextW(
                 self.hdc,
@@ -388,49 +480,145 @@ impl Canvas {
                 &raw mut cancel,
                 DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
             );
+            SelectObject(self.hdc, prev);
         }
     }
 
+    #[expect(clippy::too_many_arguments, reason = "cell paint inputs")]
     fn done(
         &self,
         list: HWND,
         state: &str,
+        subline: Option<&str>,
         selected: bool,
         row_alpha: u8,
         buttons_alpha: u8,
-        button_widths: (i32, i32),
+        widths: ButtonWidths,
     ) {
         let (back, fore) = colors(list, selected);
         let (bg, fg) = (sys_color(back), sys_color(fore));
-        let layout = cell::done_layout(
-            from_win(self.cell),
-            self.dpi,
-            button_widths.0,
-            button_widths.1,
-        );
-        let mut label = to_win(layout.label);
-        // SAFETY: the list's device context is valid for this notification; the rectangles outlive
-        // the calls.
+        let ok_fg = if selected || self.high_contrast {
+            fg
+        } else {
+            SUCCESS_GREEN
+        };
+        let sub_fg = self.muted_color(fg, selected);
+        self.fill_cell(back, selected);
+        let layout =
+            cell::two_button_layout(from_win(self.cell), self.dpi, widths.open, widths.folder);
+        let (mut line1, mut line2) = (to_win(layout.line1), to_win(layout.line2));
+        // SAFETY: `self.hdc` and fonts outlive this notification.
         unsafe {
-            FillRect(self.hdc, &raw const self.cell, GetSysColorBrush(back));
             SetBkMode(self.hdc, TRANSPARENT);
-            SetTextColor(self.hdc, COLORREF(motion::blend(bg, fg, row_alpha)));
+            let prev = SelectObject(self.hdc, self.bold.into());
+            SetTextColor(self.hdc, COLORREF(motion::blend(bg, ok_fg, row_alpha)));
             draw_text(
                 self.hdc,
                 state,
-                &mut label,
+                &mut line1,
                 DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
+            SelectObject(self.hdc, self.normal.into());
+            if let Some(sub) = subline {
+                SetTextColor(self.hdc, COLORREF(motion::blend(bg, sub_fg, row_alpha)));
+                draw_text(
+                    self.hdc,
+                    sub,
+                    &mut line2,
+                    DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            }
+            if let Some((open, folder)) = layout.buttons {
+                self.button(to_win(open), RU.row_actions.open, bg, buttons_alpha, true);
+                self.button(
+                    to_win(folder),
+                    RU.row_actions.folder,
+                    bg,
+                    buttons_alpha,
+                    false,
+                );
+            }
+            SelectObject(self.hdc, prev);
         }
-        if let Some((open, folder)) = layout.buttons {
-            self.button(to_win(open), RU.row_actions.open, bg, buttons_alpha, true);
-            self.button(
-                to_win(folder),
-                RU.row_actions.folder,
-                bg,
-                buttons_alpha,
-                false,
+    }
+
+    fn failed(
+        &self,
+        list: HWND,
+        state: &str,
+        hint: Option<&str>,
+        selected: bool,
+        alpha: u8,
+        widths: ButtonWidths,
+    ) {
+        let (back, fore) = colors(list, selected);
+        let (bg, fg) = (sys_color(back), sys_color(fore));
+        let err_fg = if selected || self.high_contrast {
+            fg
+        } else {
+            FAILURE_RED
+        };
+        let sub_fg = self.muted_color(fg, selected);
+        self.fill_cell(back, selected);
+        let layout =
+            cell::two_button_layout(from_win(self.cell), self.dpi, widths.retry, widths.why);
+        let (mut line1, mut line2) = (to_win(layout.line1), to_win(layout.line2));
+        // SAFETY: `self.hdc` and fonts outlive this notification.
+        unsafe {
+            SetBkMode(self.hdc, TRANSPARENT);
+            let prev = SelectObject(self.hdc, self.bold.into());
+            SetTextColor(self.hdc, COLORREF(motion::blend(bg, err_fg, alpha)));
+            draw_text(
+                self.hdc,
+                state,
+                &mut line1,
+                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
+            SelectObject(self.hdc, self.normal.into());
+            if let Some(sub) = hint {
+                SetTextColor(self.hdc, COLORREF(motion::blend(bg, sub_fg, alpha)));
+                draw_text(
+                    self.hdc,
+                    sub,
+                    &mut line2,
+                    DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            }
+            if let Some((retry, why)) = layout.buttons {
+                self.button(to_win(retry), RU.row_actions.retry, bg, alpha, true);
+                self.button(to_win(why), RU.row_actions.why, bg, alpha, false);
+            }
+            SelectObject(self.hdc, prev);
+        }
+    }
+
+    fn cancelled(&self, list: HWND, state: &str, selected: bool, alpha: u8, widths: ButtonWidths) {
+        let (back, fore) = colors(list, selected);
+        let (bg, fg) = (sys_color(back), sys_color(fore));
+        let muted = self.muted_color(fg, selected);
+        self.fill_cell(back, selected);
+        let layout = cell::one_button_layout(from_win(self.cell), self.dpi, widths.retry);
+        let mut line = RECT {
+            left: layout.line1.left,
+            top: self.cell.top,
+            right: layout.line1.right,
+            bottom: self.cell.bottom,
+        };
+        // SAFETY: `self.hdc` and font outlive this notification.
+        unsafe {
+            SetBkMode(self.hdc, TRANSPARENT);
+            let prev = SelectObject(self.hdc, self.normal.into());
+            SetTextColor(self.hdc, COLORREF(motion::blend(bg, muted, alpha)));
+            draw_text(
+                self.hdc,
+                state,
+                &mut line,
+                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            if let Some(retry) = layout.button {
+                self.button(to_win(retry), RU.row_actions.retry, bg, alpha, false);
+            }
+            SelectObject(self.hdc, prev);
         }
     }
 
@@ -574,9 +762,9 @@ fn colors(list: HWND, selected: bool) -> (SYS_COLOR_INDEX, SYS_COLOR_INDEX) {
     }
 }
 
-fn cell(list: HWND, index: usize) -> Option<RECT> {
+fn cell(list: HWND, index: usize, column: i32) -> Option<RECT> {
     let mut rect = RECT {
-        top: STATE_COLUMN,
+        top: column,
         left: i32::try_from(LVIR_BOUNDS).ok()?,
         ..RECT::default()
     };

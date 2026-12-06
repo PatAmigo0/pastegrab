@@ -7,7 +7,8 @@ use pastegrab_domain::job::{
     FailureKind, JobEvent, JobId, JobState, Permits, Step, Waiting, schedule,
 };
 use pastegrab_domain::link::{Intent, Link, analyze};
-use pastegrab_domain::plan::{FetchPlan, Machine, Section, plan_fetch};
+use pastegrab_domain::network::{BrowserChoice, NetworkConfig, ProxyMode};
+use pastegrab_domain::plan::{FetchPlan, Machine, Section, Trim, plan_fetch};
 use pastegrab_domain::profile::{HeightCap, ProfileKind};
 
 use crate::failure::Failure;
@@ -16,8 +17,26 @@ use crate::ports::{Choices, Resolved, Source, ViewUpdate};
 /// How often a retryable failure sends a job back to the probe.
 const MAX_RETRIES: u8 = 2;
 
-/// User-editable preferences from the Settings dialog.
+/// How pastegrab checks for and announces newer versions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpdatePrefs {
+    /// Run the daily background check for newer releases.
+    pub auto_check: bool,
+    /// Announce available updates with sound, Windows notification and banner.
+    pub notify: bool,
+}
+
+impl Default for UpdatePrefs {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            notify: true,
+        }
+    }
+}
+
+/// User-editable preferences from the Settings dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Preferences {
     /// Whether focusing the window picks up a link from the clipboard.
     pub clipboard: bool,
@@ -27,6 +46,14 @@ pub struct Preferences {
     pub height_cap: HeightCap,
     /// Maximum parallel downloads (`1..=4`).
     pub downloads: u8,
+    /// Proxy routing mode.
+    pub proxy: ProxyMode,
+    /// Browser cookie source for yt-dlp.
+    pub browser: BrowserChoice,
+    /// Automatic update checks and update notifications.
+    pub updates: UpdatePrefs,
+    /// Send a one-time anonymized hardware snapshot (OS, CPU, GPU) per version.
+    pub telemetry: bool,
 }
 
 /// The person's choices and the machine's limits.
@@ -52,6 +79,16 @@ pub struct Settings {
     pub height_cap: HeightCap,
     /// Saved override for parallel downloads (`None` follows `deploy.json`).
     pub downloads_override: Option<u8>,
+    /// Proxy routing mode.
+    pub proxy: ProxyMode,
+    /// Browser cookie source for yt-dlp.
+    pub browser: BrowserChoice,
+    /// Automatic update checks and update notifications.
+    pub updates: UpdatePrefs,
+    /// Send a one-time anonymized hardware snapshot (OS, CPU, GPU) per version.
+    pub telemetry: bool,
+    /// Last seen app version, saved so the "updated" banner shows once per release.
+    pub last_version: Option<String>,
 }
 
 /// A paste and the choices made with it.
@@ -84,12 +121,16 @@ pub enum Input {
     Start(JobId),
     /// Another profile; a probed job gets a new plan from the same probe.
     Profile(JobId, ProfileKind),
+    /// Another fragment range; a probed job gets a new plan from the same probe.
+    Section(JobId, Option<Section>),
     /// Another destination folder for jobs that haven't started their download.
     Dest(PathBuf),
     /// The profile later video links start with.
     DefaultProfile(ProfileKind),
     /// The person finished or skipped this tutorial version.
     TutorialSeen(u32),
+    /// The person has seen the release version banner for this version.
+    VersionSeen(String),
     /// Preferences saved from the Settings dialog.
     Preferences(Preferences),
     /// A worker finished a step.
@@ -105,8 +146,8 @@ pub enum Outcome {
     Probed(Result<Resolved, Failure>),
     /// The downloaded file.
     Fetched(Result<PathBuf, Failure>),
-    /// The file in its final place.
-    Converted(Result<PathBuf, Failure>),
+    /// The file in its final place and its byte size when known.
+    Converted(Result<(PathBuf, Option<u64>), Failure>),
 }
 
 impl Outcome {
@@ -142,6 +183,8 @@ pub enum Effect {
     Show(ViewUpdate),
     /// Keep the person's choices for the next start.
     Save(Choices),
+    /// Update live network preferences for subsequent steps.
+    Network(NetworkConfig),
 }
 
 /// A step with everything its worker needs.
@@ -204,8 +247,18 @@ pub struct ConvertTask {
     pub duration: Option<u32>,
     /// The destination folder.
     pub dest: PathBuf,
+    /// Exact cut made locally when section fetch fell back to the whole stream.
+    pub trim: Option<Trim>,
     /// Working folders to remove once the file is in place.
     pub cleanup: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SectionMode {
+    /// Ask yt-dlp/ffmpeg to fetch only the requested time range.
+    Remote,
+    /// Download the whole stream and trim locally in ffmpeg.
+    LocalTrim,
 }
 
 #[derive(Debug)]
@@ -214,6 +267,7 @@ struct Job {
     link: Link,
     profile: ProfileKind,
     section: Option<Section>,
+    section_mode: SectionMode,
     state: JobState,
     resolved: Option<Resolved>,
     plan: Option<FetchPlan>,
@@ -261,19 +315,14 @@ impl Queue {
             Input::Resume(id) => {
                 self.apply(id, JobEvent::Resume, &mut fx);
             }
-            Input::Retry(id) => {
-                if let Some(job) = self.job(id) {
-                    job.retries = 0;
-                    job.cleaned = false;
-                }
-                self.apply(id, JobEvent::Retry, &mut fx);
-            }
+            Input::Retry(id) => self.retry_job(id, &mut fx),
             Input::Start(id) => {
                 if let Some(job) = self.job(id) {
                     job.held = false;
                 }
             }
             Input::Profile(id, profile) => self.reprofile(id, profile, &mut fx),
+            Input::Section(id, section) => self.resection(id, section, &mut fx),
             Input::Dest(dest) if dest != self.settings.dest => {
                 self.settings.dest = dest;
                 fx.push(self.choices());
@@ -286,8 +335,17 @@ impl Queue {
                 self.settings.tutorial = version;
                 fx.push(self.choices());
             }
+            Input::VersionSeen(version)
+                if self.settings.last_version.as_deref() != Some(version.as_str()) =>
+            {
+                self.settings.last_version = Some(version);
+                fx.push(self.choices());
+            }
             Input::Preferences(prefs) => self.set_preferences(prefs, &mut fx),
-            Input::Dest(_) | Input::DefaultProfile(_) | Input::TutorialSeen(_) => {}
+            Input::Dest(_)
+            | Input::DefaultProfile(_)
+            | Input::TutorialSeen(_)
+            | Input::VersionSeen(_) => {}
             Input::Done(id, outcome) => self.done(id, outcome, &mut fx),
             Input::Shutdown => {
                 self.shutdown(&mut fx);
@@ -322,11 +380,29 @@ impl Queue {
             fx.push(Effect::Show(ViewUpdate::NoLinks));
         }
         for link in links {
+            let key = link.dedup_key();
             let active = self
                 .jobs
                 .iter()
-                .any(|j| !j.state.is_over() && j.link.dedup_key() == link.dedup_key());
+                .any(|j| !j.state.is_over() && j.link.dedup_key() == key);
             if active {
+                continue;
+            }
+            if let Some(existing) = self.jobs.iter().rev().find_map(|j| {
+                (matches!(j.state, JobState::Failed(_) | JobState::Cancelled)
+                    && j.link.dedup_key() == key)
+                    .then_some(j.id)
+            }) {
+                if let Some(job) = self.job(existing) {
+                    job.held = paste.hold;
+                    if paste.section.is_some() {
+                        job.section = paste.section;
+                    }
+                    if let Some(profile) = paste.profile {
+                        job.profile = profile;
+                    }
+                }
+                self.retry_job(existing, fx);
                 continue;
             }
             let id = JobId(self.next_id);
@@ -345,6 +421,7 @@ impl Queue {
                 link,
                 profile,
                 section: paste.section,
+                section_mode: SectionMode::Remote,
                 state: JobState::Queued,
                 resolved: None,
                 plan: None,
@@ -356,6 +433,19 @@ impl Queue {
                 held: paste.hold,
             });
         }
+    }
+
+    fn retry_job(&mut self, id: JobId, fx: &mut Vec<Effect>) {
+        if let Some(job) = self.job(id) {
+            job.retries = 0;
+            job.impersonate = false;
+            job.cleaned = false;
+            job.section_mode = SectionMode::Remote;
+            job.resolved = None;
+            job.plan = None;
+            job.fetched = None;
+        }
+        self.apply(id, JobEvent::Retry, fx);
     }
 
     /// Cancels or pauses a job, stopping its worker first when one runs.
@@ -422,11 +512,14 @@ impl Queue {
         match outcome {
             Outcome::Probed(Ok(resolved)) => {
                 let profile = job.profile;
+                let fetch_section = (job.section_mode == SectionMode::Remote)
+                    .then_some(job.section)
+                    .flatten();
                 let planned = plan_fetch(
                     &resolved.info,
                     &profile.profile().with_cap(height_cap),
                     machine,
-                    job.section,
+                    fetch_section,
                 );
                 let title = resolved.info.title.clone();
                 let duration = resolved.info.duration;
@@ -465,9 +558,9 @@ impl Queue {
                 job.fetched = Some(file);
                 self.apply(id, JobEvent::Finish(Step::Fetch), fx);
             }
-            Outcome::Converted(Ok(file)) => {
+            Outcome::Converted(Ok((file, size))) => {
                 self.apply(id, JobEvent::Finish(Step::Convert), fx);
-                fx.push(Effect::Show(ViewUpdate::Finished { id, file }));
+                fx.push(Effect::Show(ViewUpdate::Finished { id, file, size }));
             }
             Outcome::Probed(Err(f)) | Outcome::Fetched(Err(f)) | Outcome::Converted(Err(f)) => {
                 self.fail(id, f, fx);
@@ -480,16 +573,29 @@ impl Queue {
         let Some(job) = self.job(id) else {
             return;
         };
-        let retry = match failure.kind {
-            FailureKind::BotWall if !job.impersonate => {
-                job.impersonate = true;
-                true
+        let fetching_section = job.state == JobState::Fetching
+            && job.section.is_some()
+            && job.section_mode == SectionMode::Remote;
+        let retry = if fetching_section
+            && matches!(
+                failure.kind,
+                FailureKind::Expired | FailureKind::BotWall | FailureKind::ProxyError
+            ) {
+            // Section download uses ffmpeg directly; fall back to full stream and cut locally.
+            job.section_mode = SectionMode::LocalTrim;
+            true
+        } else {
+            match failure.kind {
+                FailureKind::BotWall if !job.impersonate => {
+                    job.impersonate = true;
+                    true
+                }
+                FailureKind::Expired | FailureKind::Network if job.retries < MAX_RETRIES => {
+                    job.retries += 1;
+                    true
+                }
+                _ => false,
             }
-            FailureKind::Expired | FailureKind::Network if job.retries < MAX_RETRIES => {
-                job.retries += 1;
-                true
-            }
-            _ => false,
         };
         self.apply(id, JobEvent::Fail(failure.kind), fx);
         if retry {
@@ -509,6 +615,13 @@ impl Queue {
             max_height: (self.settings.height_cap != HeightCap::Screen)
                 .then_some(self.settings.height_cap),
             downloads: self.settings.downloads_override,
+            proxy: (self.settings.proxy != ProxyMode::System).then(|| self.settings.proxy.clone()),
+            browser: (self.settings.browser != BrowserChoice::None)
+                .then(|| self.settings.browser.clone()),
+            auto_update: (!self.settings.updates.auto_check).then_some(false),
+            update_notifications: (!self.settings.updates.notify).then_some(false),
+            telemetry: (!self.settings.telemetry).then_some(false),
+            last_version: self.settings.last_version.clone(),
         })
     }
 
@@ -516,19 +629,34 @@ impl Queue {
         let downloads = prefs.downloads.clamp(1, 4);
         let downloads_changed = usize::from(downloads) != self.settings.permits.fetches;
         let cap_changed = prefs.height_cap != self.settings.height_cap;
+        let net_changed =
+            prefs.proxy != self.settings.proxy || prefs.browser != self.settings.browser;
         let changed = downloads_changed
             || cap_changed
+            || net_changed
             || prefs.clipboard != self.settings.clipboard
-            || prefs.close_to_tray != self.settings.close_to_tray;
+            || prefs.close_to_tray != self.settings.close_to_tray
+            || prefs.updates != self.settings.updates
+            || prefs.telemetry != self.settings.telemetry;
         if !changed {
             return;
         }
         self.settings.clipboard = prefs.clipboard;
         self.settings.close_to_tray = prefs.close_to_tray;
         self.settings.height_cap = prefs.height_cap;
+        self.settings.proxy = prefs.proxy;
+        self.settings.browser = prefs.browser;
+        self.settings.updates = prefs.updates;
+        self.settings.telemetry = prefs.telemetry;
         if downloads_changed {
             self.settings.permits.fetches = usize::from(downloads);
             self.settings.downloads_override = Some(downloads);
+        }
+        if net_changed {
+            fx.push(Effect::Network(NetworkConfig {
+                proxy: self.settings.proxy.clone(),
+                browser: self.settings.browser.clone(),
+            }));
         }
         fx.push(self.choices());
         if cap_changed {
@@ -551,27 +679,67 @@ impl Queue {
     }
 
     fn reprofile(&mut self, id: JobId, profile: ProfileKind, fx: &mut Vec<Effect>) {
+        let Some(job) = self.job(id) else {
+            return;
+        };
+        if !matches!(
+            job.state,
+            JobState::Queued
+                | JobState::Probing
+                | JobState::Ready
+                | JobState::Paused(Waiting::Queued | Waiting::Ready)
+        ) {
+            return;
+        }
+        job.profile = profile;
+        self.replan(id, fx);
+    }
+
+    fn resection(&mut self, id: JobId, section: Option<Section>, fx: &mut Vec<Effect>) {
+        let Some(job) = self.job(id) else {
+            return;
+        };
+        if !matches!(
+            job.state,
+            JobState::Queued
+                | JobState::Probing
+                | JobState::Ready
+                | JobState::Paused(Waiting::Queued | Waiting::Ready)
+        ) {
+            return;
+        }
+        if job.section == section {
+            return;
+        }
+        job.section = section;
+        job.section_mode = SectionMode::Remote;
+        self.replan(id, fx);
+    }
+
+    fn replan(&mut self, id: JobId, fx: &mut Vec<Effect>) {
         let machine = self.settings.machine;
         let height_cap = self.settings.height_cap;
         let Some(job) = self.job(id) else {
             return;
         };
-        let probed = match job.state {
-            JobState::Queued | JobState::Probing | JobState::Paused(Waiting::Queued) => false,
-            JobState::Ready | JobState::Paused(Waiting::Ready) => true,
-            _ => return,
-        };
-        job.profile = profile;
+        let probed = matches!(
+            job.state,
+            JobState::Ready | JobState::Paused(Waiting::Ready)
+        );
         let Some(resolved) = job.resolved.as_ref().filter(|_| probed) else {
             return;
         };
+        let profile = job.profile;
         let title = resolved.info.title.clone();
         let duration = resolved.info.duration;
+        let fetch_section = (job.section_mode == SectionMode::Remote)
+            .then_some(job.section)
+            .flatten();
         let update = match plan_fetch(
             &resolved.info,
             &profile.profile().with_cap(height_cap),
             machine,
-            job.section,
+            fetch_section,
         ) {
             Ok(plan) => {
                 job.plan = Some(plan.clone());
@@ -642,6 +810,13 @@ impl Queue {
             Step::Convert => {
                 let resolved = job.resolved.as_ref()?;
                 let fetch_dir = job.fetch_dir.clone().unwrap_or(fetch_dir);
+                let trim = job
+                    .section
+                    .filter(|_| job.section_mode == SectionMode::LocalTrim)
+                    .map(|section| Trim {
+                        start: section.start(),
+                        length: section.length(),
+                    });
                 Task::Convert(ConvertTask {
                     file: job.fetched.clone()?,
                     profile: job.profile,
@@ -649,6 +824,7 @@ impl Queue {
                     fallback: job.link.id.clone().unwrap_or_else(|| "video".to_owned()),
                     duration: resolved.info.duration,
                     dest,
+                    trim,
                     cleanup: vec![fetch_dir, probe_dir],
                 })
             }

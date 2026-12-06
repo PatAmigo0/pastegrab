@@ -77,7 +77,7 @@ impl Files for MemFiles {
         lock(&self.0).contains(path)
     }
 
-    fn place(&self, from: &Path, to: &Path) -> io::Result<()> {
+    fn place(&self, from: &Path, to: &Path) -> io::Result<Option<u64>> {
         let mut files = lock(&self.0);
         if files.contains(to) {
             return Err(io::ErrorKind::AlreadyExists.into());
@@ -86,7 +86,7 @@ impl Files for MemFiles {
             return Err(io::ErrorKind::NotFound.into());
         }
         files.insert(to.to_owned());
-        Ok(())
+        Ok(None)
     }
 
     fn remove_tree(&self, path: &Path) -> io::Result<()> {

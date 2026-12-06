@@ -11,7 +11,13 @@ use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 
 use pastegrab_app::ports::Exit;
+use pastegrab_domain::network::{
+    DetectedBrowser, ProxyUrl, browser_id_from_progid, parse_win_proxy_server,
+};
 use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Graphics::Gdi::{
+    DISPLAY_DEVICE_MIRRORING_DRIVER, DISPLAY_DEVICEW, EnumDisplayDevicesW,
+};
 use windows::Win32::Storage::FileSystem::{GetShortPathNameW, MOVEFILE_WRITE_THROUGH, MoveFileExW};
 use windows::Win32::System::Diagnostics::Debug::{
     GetErrorMode, SEM_FAILCRITICALERRORS, SetErrorMode, THREAD_ERROR_MODE,
@@ -24,10 +30,14 @@ use windows::Win32::System::JobObjects::{
 use windows::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+    RegOpenKeyExW, RegQueryValueExW,
+};
 use windows::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_SUSPENDED, ResumeThread,
 };
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{HSTRING, PCWSTR, w};
 
 use super::lock;
 
@@ -169,4 +179,249 @@ pub(crate) fn mark_downloaded(file: &Path) {
     stream.push(":Zone.Identifier");
     // FAT volumes have no alternate streams, and the file works without the mark.
     let _ = fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+}
+
+/// Reads the enabled `WinINET` proxy from HKCU, falling back to standard proxy env variables.
+pub(crate) fn system_proxy() -> Option<ProxyUrl> {
+    if let Some(proxy) = wininet_proxy() {
+        return Some(proxy);
+    }
+    for name in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        if let Ok(value) = std::env::var(name)
+            && let Ok(url) = ProxyUrl::parse(&value)
+        {
+            return Some(url);
+        }
+    }
+    None
+}
+
+fn wininet_proxy() -> Option<ProxyUrl> {
+    let mut key = HKEY::default();
+    // SAFETY: `key` is closed before returning; the registry path is static.
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"),
+            Some(0),
+            KEY_READ,
+            &raw mut key,
+        )
+    };
+    if opened.is_err() {
+        return None;
+    }
+    let enabled = query_dword(key, w!("ProxyEnable")) == Some(1);
+    let server = if enabled {
+        query_string(key, w!("ProxyServer"))
+    } else {
+        None
+    };
+    // SAFETY: `key` was opened above and is closed once here.
+    let _ = unsafe { RegCloseKey(key) };
+    server.as_deref().and_then(parse_win_proxy_server)
+}
+
+fn query_dword(key: HKEY, name: PCWSTR) -> Option<u32> {
+    let mut kind = REG_VALUE_TYPE::default();
+    let mut value = 0_u32;
+    let mut len = u32::try_from(size_of::<u32>()).ok()?;
+    // SAFETY: `value` holds `len` writable bytes for this call.
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            name,
+            None,
+            Some(&raw mut kind),
+            Some((&raw mut value).cast::<u8>()),
+            Some(&raw mut len),
+        )
+    };
+    (status.is_ok() && kind == REG_DWORD).then_some(value)
+}
+
+fn query_string(key: HKEY, name: PCWSTR) -> Option<String> {
+    let mut kind = REG_VALUE_TYPE::default();
+    let mut len = 0_u32;
+    // SAFETY: queries only the required byte length.
+    let probe = unsafe {
+        RegQueryValueExW(
+            key,
+            name,
+            None,
+            Some(&raw mut kind),
+            None,
+            Some(&raw mut len),
+        )
+    };
+    if probe.is_err() || kind != REG_SZ || len == 0 || len > 16 * 1024 {
+        return None;
+    }
+    let units = usize::try_from(len).ok()?.div_ceil(2);
+    let mut buf = vec![0_u16; units];
+    let mut byte_len = u32::try_from(units * 2).ok()?;
+    // SAFETY: `buf` holds `byte_len` writable bytes for this call.
+    let read = unsafe {
+        RegQueryValueExW(
+            key,
+            name,
+            None,
+            Some(&raw mut kind),
+            Some(buf.as_mut_ptr().cast::<u8>()),
+            Some(&raw mut byte_len),
+        )
+    };
+    if read.is_err() || kind != REG_SZ {
+        return None;
+    }
+    let end = buf.iter().position(|&unit| unit == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..end]))
+}
+
+/// Scans installed Windows browser profile folders and marks the OS default HTTP browser first.
+pub(crate) fn detected_browsers() -> Vec<DetectedBrowser> {
+    let default_id = default_browser_id();
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
+    let mut found = Vec::new();
+
+    let mut check = |id: &str, label: &str, arg: String, dir: Option<PathBuf>| {
+        if dir.is_some_and(|p| p.is_dir()) {
+            found.push(DetectedBrowser {
+                id: id.to_owned(),
+                label: label.to_owned(),
+                ytdlp_arg: arg,
+                is_default: default_id == Some(id),
+            });
+        }
+    };
+
+    check(
+        "chrome",
+        "Google Chrome",
+        "chrome".to_owned(),
+        local.as_ref().map(|d| d.join(r"Google\Chrome\User Data")),
+    );
+    if let Some(yandex_root) = local
+        .as_ref()
+        .map(|d| d.join(r"Yandex\YandexBrowser\User Data"))
+        .filter(|p| p.is_dir())
+    {
+        let profile = yandex_root.join("Default");
+        let target = if profile.is_dir() {
+            profile
+        } else {
+            yandex_root
+        };
+        check(
+            "yandex",
+            "Яндекс Браузер",
+            format!("chromium:{}", target.display()),
+            Some(target),
+        );
+    }
+    check(
+        "firefox",
+        "Firefox",
+        "firefox".to_owned(),
+        roaming
+            .as_ref()
+            .map(|d| d.join(r"Mozilla\Firefox\Profiles")),
+    );
+    check(
+        "edge",
+        "Microsoft Edge",
+        "edge".to_owned(),
+        local.as_ref().map(|d| d.join(r"Microsoft\Edge\User Data")),
+    );
+    check(
+        "opera",
+        "Opera",
+        "opera".to_owned(),
+        roaming
+            .as_ref()
+            .map(|d| d.join(r"Opera Software\Opera Stable")),
+    );
+    check(
+        "brave",
+        "Brave",
+        "brave".to_owned(),
+        local
+            .as_ref()
+            .map(|d| d.join(r"BraveSoftware\Brave-Browser\User Data")),
+    );
+    check(
+        "vivaldi",
+        "Vivaldi",
+        "vivaldi".to_owned(),
+        local.as_ref().map(|d| d.join(r"Vivaldi\User Data")),
+    );
+    check(
+        "chromium",
+        "Chromium",
+        "chromium".to_owned(),
+        local.as_ref().map(|d| d.join(r"Chromium\User Data")),
+    );
+
+    found.sort_by_key(|b| !b.is_default);
+    found
+}
+
+fn default_browser_id() -> Option<&'static str> {
+    let mut key = HKEY::default();
+    // SAFETY: `key` is closed before returning; the registry path is static.
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice"),
+            Some(0),
+            KEY_READ,
+            &raw mut key,
+        )
+    };
+    if opened.is_err() {
+        return None;
+    }
+    let prog_id = query_string(key, w!("ProgId"));
+    // SAFETY: `key` was opened above and is closed once here.
+    let _ = unsafe { RegCloseKey(key) };
+    prog_id.as_deref().and_then(browser_id_from_progid)
+}
+
+/// Lists deduplicated non-mirroring GPU adapter names from `EnumDisplayDevicesW`.
+pub(crate) fn gpu_names() -> Vec<String> {
+    let mut names = Vec::new();
+    for idx in 0_u32..32 {
+        let mut dev = DISPLAY_DEVICEW {
+            cb: u32::try_from(size_of::<DISPLAY_DEVICEW>()).unwrap_or(u32::MAX),
+            ..Default::default()
+        };
+        // SAFETY: `dev.cb` is set and `dev` outlives the query.
+        let ok = unsafe { EnumDisplayDevicesW(None, idx, &raw mut dev, 0) }.as_bool();
+        if !ok {
+            break;
+        }
+        if dev.StateFlags.0 & DISPLAY_DEVICE_MIRRORING_DRIVER.0 != 0 {
+            continue;
+        }
+        let end = dev
+            .DeviceString
+            .iter()
+            .position(|&u| u == 0)
+            .unwrap_or(dev.DeviceString.len());
+        let name = String::from_utf16_lossy(&dev.DeviceString[..end])
+            .trim()
+            .to_owned();
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }

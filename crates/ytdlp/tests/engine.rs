@@ -313,3 +313,55 @@ fn a_plain_file_goes_to_the_direct_fetcher_and_yt_dlp_takes_over_when_it_fails()
     let refused = Failure::new(FailureKind::Network, "403");
     assert_eq!(fetch(vec![Err(refused)]), (work.join("Cops1922.mp4"), 1));
 }
+
+#[test]
+fn network_config_passes_proxy_cookies_and_redacts_failure_credentials() {
+    use pastegrab_app::network::SharedNetwork;
+    use pastegrab_domain::network::{
+        BrowserChoice, DetectedBrowser, NetworkConfig, ProxyMode, ProxyUrl,
+    };
+
+    let dir = TempDir::new("ytdlp-net").expect("a temp folder");
+    let err =
+        "ERROR: [youtube] AAAAAAAAAAA: Unable to connect to proxy http://bob:secret@127.0.0.1:8080";
+    let runner = Arc::new(ScriptedRunner::default().script(YTDLP, Transcript::new(&[err], 1)));
+    let proxy = ProxyUrl::parse("http://bob:secret@127.0.0.1:8080").expect("proxy");
+    let browsers = vec![DetectedBrowser {
+        id: "chrome".into(),
+        label: "Google Chrome".into(),
+        ytdlp_arg: "chrome".into(),
+        is_default: true,
+    }];
+    let network = SharedNetwork::new(
+        NetworkConfig {
+            proxy: ProxyMode::Manual(proxy),
+            browser: BrowserChoice::Auto,
+        },
+        Arc::new(|| None),
+        Arc::new(move || browsers.clone()),
+    );
+    let engine = Engine::new(PathBuf::from(YTDLP), dir.path().join("cache"));
+    let ytdlp = YtDlp::with_network(Arc::clone(&runner) as _, engine, None, network);
+    let failure = ytdlp
+        .resolve(
+            &link(ZOO),
+            &dir.path().join("job"),
+            false,
+            &Cancel::default(),
+        )
+        .expect_err("proxy error");
+    assert_eq!(failure.kind, FailureKind::ProxyError);
+    assert!(!failure.detail.contains("secret"));
+    assert!(failure.detail.contains("http://***@127.0.0.1:8080"));
+
+    let call = &runner.calls()[0];
+    assert!(call.args.contains(&"--proxy".into()));
+    assert!(!call.args.contains(&"--geo-verification-proxy".into()));
+    assert!(call.args.contains(&"--cookies-from-browser".into()));
+    assert!(call.args.contains(&"chrome".into()));
+    assert!(
+        call.env
+            .iter()
+            .any(|(k, v)| k == "http_proxy" && v == "http://bob:secret@127.0.0.1:8080")
+    );
+}

@@ -33,6 +33,8 @@ pub struct Row {
     pub progress: Option<(Phase, Progress)>,
     /// The finished file.
     pub file: Option<PathBuf>,
+    /// Size of the finished file on disk, in bytes.
+    pub file_size: Option<u64>,
     /// Why the job stopped.
     pub failure: Option<Failure>,
 }
@@ -100,6 +102,7 @@ impl Board {
                     no_plan: None,
                     progress: None,
                     file: None,
+                    file_size: None,
                     failure: None,
                 });
                 Change::Added
@@ -112,6 +115,8 @@ impl Board {
                 }
                 if state == JobState::Queued {
                     row.failure = None;
+                    row.file = None;
+                    row.file_size = None;
                 }
             }),
             ViewUpdate::Planned {
@@ -140,7 +145,10 @@ impl Board {
                 row.plan = None;
                 row.no_plan = Some(reason);
             }),
-            ViewUpdate::Finished { id, file } => self.edit(id, |row| row.file = Some(file)),
+            ViewUpdate::Finished { id, file, size } => self.edit(id, |row| {
+                row.file = Some(file);
+                row.file_size = size;
+            }),
             ViewUpdate::Failed { id, failure } => self.edit(id, |row| row.failure = Some(failure)),
         }
     }
@@ -294,8 +302,10 @@ mod tests {
         board.apply(ViewUpdate::Finished {
             id: JobId(1),
             file: done.clone(),
+            size: Some(4096),
         });
         assert_eq!(board.rows()[0].file, Some(done));
+        assert_eq!(board.rows()[0].file_size, Some(4096));
         assert_eq!(
             board.progress(JobId(9), Phase::Download, numbers),
             Change::Nothing

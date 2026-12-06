@@ -8,6 +8,7 @@ pub mod machine;
 pub mod selftest;
 #[cfg(windows)]
 mod sys;
+pub mod telemetry;
 mod unpack;
 pub mod updater;
 

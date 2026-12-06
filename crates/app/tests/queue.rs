@@ -4,10 +4,13 @@ use std::path::PathBuf;
 
 use pastegrab_app::Failure;
 use pastegrab_app::ports::{Choices, Resolved, Source, ViewUpdate};
-use pastegrab_app::queue::{Effect, Input, Outcome, Paste, Preferences, Queue, Settings, Task};
+use pastegrab_app::queue::{
+    Effect, Input, Outcome, Paste, Preferences, Queue, Settings, Task, UpdatePrefs,
+};
 use pastegrab_domain::job::{FailureKind, JobId, JobState, Permits, Step};
 use pastegrab_domain::media::{Format, Protocol, VideoCodec, VideoStream};
-use pastegrab_domain::plan::{Machine, PlanError};
+use pastegrab_domain::network::{BrowserChoice, NetworkConfig, ProxyMode, ProxyUrl};
+use pastegrab_domain::plan::{Machine, PlanError, Section, Trim};
 use pastegrab_domain::profile::{HeightCap, ProfileKind};
 use pastegrab_testkit::media;
 
@@ -23,6 +26,11 @@ fn queue() -> Queue {
         close_to_tray: false,
         height_cap: HeightCap::Screen,
         downloads_override: None,
+        proxy: ProxyMode::System,
+        browser: BrowserChoice::None,
+        updates: UpdatePrefs::default(),
+        telemetry: true,
+        last_version: None,
     })
 }
 
@@ -99,11 +107,12 @@ fn a_job_walks_from_probe_to_done() {
 
     let fx = q.handle(Input::Done(
         JobId(1),
-        Outcome::Converted(Ok(PathBuf::from("/videos/Race.mp4"))),
+        Outcome::Converted(Ok((PathBuf::from("/videos/Race.mp4"), Some(12_345)))),
     ));
     assert!(fx.contains(&Effect::Show(ViewUpdate::Finished {
         id: JobId(1),
         file: PathBuf::from("/videos/Race.mp4"),
+        size: Some(12_345),
     })));
     assert!(q.is_idle());
 }
@@ -164,7 +173,7 @@ fn cancelling_a_fetch_cleans_its_original_folder_and_done_jobs_stay_untouched() 
     ));
     q.handle(Input::Done(
         JobId(1),
-        Outcome::Converted(Ok(PathBuf::from("/videos/Race.mp4"))),
+        Outcome::Converted(Ok((PathBuf::from("/videos/Race.mp4"), None))),
     ));
     assert_eq!(q.handle(Input::Cancel(JobId(1))), []);
 }
@@ -355,15 +364,27 @@ fn preferences_save_once_replan_held_jobs_and_start_queued_fetches() {
     let fx = q.handle(Input::Done(JobId(1), Outcome::Probed(Ok(hd))));
     assert_eq!(planned(&fx).as_deref(), Some("136+140"));
 
+    let proxy = ProxyUrl::parse("http://127.0.0.1:8080").expect("proxy");
     let prefs = Preferences {
         clipboard: false,
         close_to_tray: true,
         height_cap: HeightCap::AtMost(1080),
         downloads: 3,
+        proxy: ProxyMode::Manual(proxy.clone()),
+        browser: BrowserChoice::Auto,
+        updates: UpdatePrefs {
+            auto_check: false,
+            notify: false,
+        },
+        telemetry: false,
     };
-    let fx = q.handle(Input::Preferences(prefs));
+    let fx = q.handle(Input::Preferences(prefs.clone()));
     assert_eq!(started(&fx), [], "replan does not re-probe");
     assert_eq!(planned(&fx).as_deref(), Some("137+140"));
+    assert!(fx.contains(&Effect::Network(NetworkConfig {
+        proxy: ProxyMode::Manual(proxy.clone()),
+        browser: BrowserChoice::Auto,
+    })));
     assert!(fx.contains(&Effect::Save(Choices {
         dest: Some(PathBuf::from("/videos")),
         profile: Some(ProfileKind::Video),
@@ -372,6 +393,12 @@ fn preferences_save_once_replan_held_jobs_and_start_queued_fetches() {
         close_to_tray: Some(true),
         max_height: Some(HeightCap::AtMost(1080)),
         downloads: Some(3),
+        proxy: Some(ProxyMode::Manual(proxy)),
+        browser: Some(BrowserChoice::Auto),
+        auto_update: Some(false),
+        update_notifications: Some(false),
+        telemetry: Some(false),
+        last_version: None,
     })));
     assert_eq!(q.handle(Input::Preferences(prefs)), []);
 
@@ -389,6 +416,69 @@ fn preferences_save_once_replan_held_jobs_and_start_queued_fetches() {
         close_to_tray: false,
         height_cap: HeightCap::Screen,
         downloads: 3,
+        proxy: ProxyMode::System,
+        browser: BrowserChoice::None,
+        updates: UpdatePrefs::default(),
+        telemetry: true,
     }));
     assert_eq!(started(&fx), [(JobId(3), Step::Fetch)]);
+}
+
+#[test]
+fn pasting_a_failed_link_retries_in_place_and_section_fallback_trims_locally() {
+    let mut q = queue();
+    q.handle(paste("https://olympics.com/ru/video/some-race"));
+    let geo = Failure::new(FailureKind::GeoBlocked, "geo restriction");
+    q.handle(Input::Done(JobId(1), Outcome::Probed(Err(geo))));
+    assert_eq!(
+        q.states(),
+        [(JobId(1), JobState::Failed(FailureKind::GeoBlocked))]
+    );
+
+    // Pasting the same failed link retries row 1 instead of duplicating it.
+    let fx = q.handle(paste("https://olympics.com/ru/video/some-race"));
+    assert_eq!(q.states(), [(JobId(1), JobState::Probing)]);
+    assert_eq!(started(&fx), [(JobId(1), Step::Probe)]);
+
+    // Section fetch that hits 403/proxy falls back to full download and local trim.
+    let mut q = queue();
+    let section = Section::new(
+        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(30),
+    )
+    .expect("section");
+    q.handle(held("https://youtu.be/AAAAAAAAAAA"));
+    q.handle(Input::Done(JobId(1), Outcome::Probed(Ok(resolved("Race")))));
+    let fx = q.handle(Input::Section(JobId(1), Some(section)));
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        Effect::Show(ViewUpdate::Planned { plan, .. }) if plan.section == Some(section)
+    )));
+    q.handle(Input::Start(JobId(1)));
+    let fx = q.handle(Input::Done(
+        JobId(1),
+        Outcome::Fetched(Err(Failure::new(FailureKind::ProxyError, "socks"))),
+    ));
+    assert_eq!(started(&fx), [(JobId(1), Step::Probe)]);
+    let fx = q.handle(Input::Done(JobId(1), Outcome::Probed(Ok(resolved("Race")))));
+    let fetch = fx.iter().find_map(|e| match e {
+        Effect::Start(_, Task::Fetch(t)) => Some(t.clone()),
+        _ => None,
+    });
+    assert_eq!(fetch.expect("fallback fetch").plan.section, None);
+    let fx = q.handle(Input::Done(
+        JobId(1),
+        Outcome::Fetched(Ok(PathBuf::from("/videos/.pastegrab-1/a.mp4"))),
+    ));
+    let convert = fx.iter().find_map(|e| match e {
+        Effect::Start(_, Task::Convert(t)) => Some(t.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        convert.expect("convert").trim,
+        Some(Trim {
+            start: std::time::Duration::from_secs(10),
+            length: std::time::Duration::from_secs(20),
+        })
+    );
 }

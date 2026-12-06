@@ -53,6 +53,57 @@ impl Section {
     }
 }
 
+/// Parses a human timecode (`SS`, `MM:SS` or `HH:MM:SS`) into a duration.
+#[must_use]
+pub fn parse_timecode(raw: &str) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    let parse_u64 = |s: &str| {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<u64>().ok())
+            .flatten()
+    };
+    let secs = match parts.as_slice() {
+        [s] => parse_u64(s)?,
+        [m, s] => {
+            let m = parse_u64(m)?;
+            let s = parse_u64(s)?;
+            if s >= 60 {
+                return None;
+            }
+            m.checked_mul(60)?.checked_add(s)?
+        }
+        [h, m, s] => {
+            let h = parse_u64(h)?;
+            let m = parse_u64(m)?;
+            let s = parse_u64(s)?;
+            if m >= 60 || s >= 60 {
+                return None;
+            }
+            h.checked_mul(3600)?
+                .checked_add(m.checked_mul(60)?)?
+                .checked_add(s)?
+        }
+        _ => return None,
+    };
+    Some(Duration::from_secs(secs))
+}
+
+/// Formats a duration as `M:SS` or `H:MM:SS`.
+#[must_use]
+pub fn format_timecode(at: Duration) -> String {
+    let total = at.as_secs();
+    let (h, m, s) = (total / 3600, total / 60 % 60, total % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
 /// The exact cut the convert step makes, measured in the fetched file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Trim {
@@ -403,4 +454,26 @@ fn audio_action(goal: AudioGoal, found: AudioCodec, container: Container) -> Aud
         .filter(|&c| container.accepts_audio(c))
         .unwrap_or(AudioCodec::Aac);
     AudioAction::Encode(codec)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{format_timecode, parse_timecode};
+
+    #[test]
+    fn timecodes_parse_and_format() {
+        assert_eq!(parse_timecode("45"), Some(Duration::from_secs(45)));
+        assert_eq!(parse_timecode("1:05"), Some(Duration::from_secs(65)));
+        assert_eq!(parse_timecode("1:23:10"), Some(Duration::from_secs(4990)));
+        assert_eq!(parse_timecode(" 0:00 "), Some(Duration::ZERO));
+        assert_eq!(parse_timecode(""), None);
+        assert_eq!(parse_timecode("1:60"), None);
+        assert_eq!(parse_timecode("1:60:00"), None);
+        assert_eq!(parse_timecode("-5"), None);
+        assert_eq!(parse_timecode("1:2:3:4"), None);
+        assert_eq!(format_timecode(Duration::from_secs(65)), "1:05");
+        assert_eq!(format_timecode(Duration::from_secs(4990)), "1:23:10");
+    }
 }

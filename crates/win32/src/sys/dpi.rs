@@ -65,7 +65,9 @@ pub fn enable() {
 }
 
 /// Effective DPI of the primary monitor.
-pub(super) fn for_primary() -> i32 {
+/// Primary monitor DPI (`96`, `120`, `144`, ...).
+#[must_use]
+pub fn for_primary() -> i32 {
     // SAFETY: plain query for the primary monitor.
     let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
     for_monitor(monitor).unwrap_or_else(system_dpi)

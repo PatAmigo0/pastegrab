@@ -8,6 +8,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use pastegrab_app::ports::{Choices, SettingsStore};
+use pastegrab_domain::network::{BrowserChoice, ProxyMode, ProxyUrl};
 use pastegrab_domain::profile::{HeightCap, ProfileKind};
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +42,20 @@ struct Saved {
     max_height: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     downloads: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proxy_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proxy_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    browser: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_update: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    update_notifications: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    telemetry: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_version: Option<String>,
 }
 
 impl SettingsStore for JsonSettings {
@@ -57,10 +72,17 @@ impl SettingsStore for JsonSettings {
             close_to_tray: saved.close_to_tray,
             max_height: saved.max_height.as_deref().and_then(parse_height_cap),
             downloads: saved.downloads.filter(|n| (1..=4).contains(n)),
+            proxy: parse_proxy(saved.proxy_mode.as_deref(), saved.proxy_url.as_deref()),
+            browser: saved.browser.as_deref().and_then(BrowserChoice::parse),
+            auto_update: saved.auto_update,
+            update_notifications: saved.update_notifications,
+            telemetry: saved.telemetry,
+            last_version: saved.last_version.filter(|v| !v.trim().is_empty()),
         })
     }
 
     fn save(&self, choices: &Choices) -> io::Result<()> {
+        let (proxy_mode, proxy_url) = format_proxy(choices.proxy.as_ref());
         let saved = Saved {
             dest: choices.dest.clone(),
             profile: choices.profile.map(|kind| name(kind).to_owned()),
@@ -69,6 +91,13 @@ impl SettingsStore for JsonSettings {
             close_to_tray: choices.close_to_tray,
             max_height: choices.max_height.map(format_height_cap),
             downloads: choices.downloads.filter(|n| (1..=4).contains(n)),
+            proxy_mode,
+            proxy_url,
+            browser: choices.browser.as_ref().map(|b| b.as_str().to_owned()),
+            auto_update: choices.auto_update,
+            update_notifications: choices.update_notifications,
+            telemetry: choices.telemetry,
+            last_version: choices.last_version.clone(),
         };
         let json = serde_json::to_vec_pretty(&saved).map_err(io::Error::other)?;
         write_whole(&self.path, &json)
@@ -128,6 +157,25 @@ fn parse_height_cap(raw: &str) -> Option<HeightCap> {
             .ok()
             .filter(|&h| h > 0)
             .map(HeightCap::AtMost),
+    }
+}
+
+fn format_proxy(proxy: Option<&ProxyMode>) -> (Option<String>, Option<String>) {
+    match proxy {
+        None | Some(ProxyMode::System) => (None, None),
+        Some(ProxyMode::Direct) => (Some("direct".to_owned()), None),
+        Some(ProxyMode::Manual(url)) => (Some("manual".to_owned()), Some(url.as_str().to_owned())),
+    }
+}
+
+fn parse_proxy(mode: Option<&str>, url: Option<&str>) -> Option<ProxyMode> {
+    match mode {
+        Some("system") => Some(ProxyMode::System),
+        Some("direct") => Some(ProxyMode::Direct),
+        Some("manual") => url
+            .and_then(|raw| ProxyUrl::parse(raw).ok())
+            .map(ProxyMode::Manual),
+        _ => None,
     }
 }
 

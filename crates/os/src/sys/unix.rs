@@ -115,3 +115,70 @@ pub(crate) const fn mark_downloaded(_file: &Path) {}
 pub(crate) fn short_path(path: &Path) -> std::path::PathBuf {
     path.to_owned()
 }
+
+pub(crate) fn system_proxy() -> Option<pastegrab_domain::network::ProxyUrl> {
+    for name in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        if let Ok(value) = std::env::var(name)
+            && let Ok(url) = pastegrab_domain::network::ProxyUrl::parse(&value)
+        {
+            return Some(url);
+        }
+    }
+    None
+}
+
+pub(crate) fn detected_browsers() -> Vec<pastegrab_domain::network::DetectedBrowser> {
+    let Some(home) = std::env::home_dir() else {
+        return Vec::new();
+    };
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".config"));
+    let candidates = [
+        (
+            "firefox",
+            "Firefox",
+            "firefox",
+            home.join(".mozilla/firefox"),
+        ),
+        (
+            "chrome",
+            "Google Chrome",
+            "chrome",
+            config.join("google-chrome"),
+        ),
+        ("chromium", "Chromium", "chromium", config.join("chromium")),
+        (
+            "brave",
+            "Brave",
+            "brave",
+            config.join("BraveSoftware/Brave-Browser"),
+        ),
+        ("vivaldi", "Vivaldi", "vivaldi", config.join("vivaldi")),
+        ("opera", "Opera", "opera", config.join("opera")),
+    ];
+    let mut found = Vec::new();
+    for (id, label, arg, dir) in candidates {
+        if dir.is_dir() {
+            found.push(pastegrab_domain::network::DetectedBrowser {
+                id: id.to_owned(),
+                label: label.to_owned(),
+                ytdlp_arg: arg.to_owned(),
+                is_default: found.is_empty(),
+            });
+        }
+    }
+    found
+}
+
+pub(crate) const fn gpu_names() -> Vec<String> {
+    Vec::new()
+}

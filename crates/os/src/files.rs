@@ -16,10 +16,11 @@ impl Files for LocalFiles {
         !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
     }
 
-    fn place(&self, from: &Path, to: &Path) -> io::Result<()> {
+    fn place(&self, from: &Path, to: &Path) -> io::Result<Option<u64>> {
         // Marked first, the file never shows up under its final name unmarked.
         sys::mark_downloaded(from);
-        sys::move_no_replace(from, to)
+        sys::move_no_replace(from, to)?;
+        Ok(fs::metadata(to).ok().map(|meta| meta.len()))
     }
 
     fn remove_tree(&self, path: &Path) -> io::Result<()> {

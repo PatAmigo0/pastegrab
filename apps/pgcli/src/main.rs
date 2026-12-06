@@ -15,12 +15,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use pastegrab_app::network::SharedNetwork;
 use pastegrab_app::ports::ProcessRunner;
-use pastegrab_app::queue::{Input, Paste, Queue, Settings};
+use pastegrab_app::queue::{Input, Paste, Queue, Settings, UpdatePrefs};
 use pastegrab_app::runtime;
 use pastegrab_app::steps::Ports;
 use pastegrab_cli::TermView;
 use pastegrab_domain::job::{JobState, Permits};
+use pastegrab_domain::network::{BrowserChoice, NetworkConfig, ProxyMode};
 use pastegrab_domain::plan::Machine;
 use pastegrab_domain::profile::{HeightCap, ProfileKind};
 use pastegrab_ffmpeg::Ffmpeg;
@@ -121,8 +123,18 @@ fn run() -> Result<ExitCode, String> {
     let cache = data.join("cache").join("yt-dlp");
     let (engine, tools) = tools::find(options.tools.as_deref(), cache, temp)?;
     let runner: Arc<dyn ProcessRunner> = Arc::new(LocalRunner::new());
-    let direct = Direct::default();
-    let ytdlp = YtDlp::with_direct(Arc::clone(&runner), engine, Arc::new(direct.clone()));
+    let network = SharedNetwork::new(
+        NetworkConfig::default(),
+        Arc::new(pastegrab_os::system_proxy),
+        Arc::new(pastegrab_os::detected_browsers),
+    );
+    let direct = Direct::with_network(network.clone());
+    let ytdlp = YtDlp::with_network(
+        Arc::clone(&runner),
+        engine,
+        Some(Arc::new(direct.clone())),
+        network.clone(),
+    );
     let ffmpeg = Ffmpeg::new(runner, tools);
     let machine = Machine {
         screen_height: options.screen_height,
@@ -137,6 +149,7 @@ fn run() -> Result<ExitCode, String> {
         transcoder: Box::new(ffmpeg),
         files: Box::new(LocalFiles),
         settings: None,
+        network,
     };
     let queue = Queue::new(Settings {
         profile: ProfileKind::Video,
@@ -149,6 +162,11 @@ fn run() -> Result<ExitCode, String> {
         close_to_tray: false,
         height_cap: HeightCap::Screen,
         downloads_override: None,
+        proxy: ProxyMode::System,
+        browser: BrowserChoice::None,
+        updates: UpdatePrefs::default(),
+        telemetry: false,
+        last_version: None,
     });
     let (handle, thread) =
         runtime::start(queue, Arc::new(ports), Arc::new(TermView::default()), true);

@@ -5,6 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::time::Duration;
 
+use pastegrab_app::network::EffectiveNetwork;
 use pastegrab_domain::link::Link;
 use pastegrab_domain::plan::FetchPlan;
 use pastegrab_domain::profile::Container;
@@ -67,6 +68,19 @@ pub(crate) fn fixed(engine: &Engine) -> Vec<OsString> {
 fn tls_args(ca: &Path) -> String {
     let path = ca.to_string_lossy().replace('\'', r#"'"'"'"#);
     format!("ffmpeg_i:-tls_verify 1 -ca_file '{path}'")
+}
+
+pub(crate) fn network(net: &EffectiveNetwork) -> Vec<OsString> {
+    let mut args = Args::default();
+    if net.proxy.is_direct() {
+        args.pair("--proxy", "");
+    } else if let Some(url) = net.proxy.url() {
+        args.pair("--proxy", url.as_str());
+    }
+    if let Some(browser) = &net.cookies_from_browser {
+        args.pair("--cookies-from-browser", browser);
+    }
+    args.0
 }
 
 pub(crate) fn probe(link: &Link, job: &Path, impersonate: bool) -> Vec<OsString> {

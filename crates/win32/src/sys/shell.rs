@@ -1,14 +1,14 @@
 use std::path::{Path, PathBuf};
 
 use pastegrab_i18n::RU;
-use windows::Win32::Foundation::HINSTANCE;
-use windows::Win32::Foundation::{HGLOBAL, HWND};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Shell::{
     FILEOPENDIALOGOPTIONS, FOLDERID_Videos, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog,
@@ -93,6 +93,11 @@ pub fn inform(title: &str, text: &str) {
     message_box(None, title, text, MB_OK | MB_ICONINFORMATION);
 }
 
+/// News in a message box owned by `owner`.
+pub(super) fn inform_owned(owner: HWND, title: &str, text: &str) {
+    message_box(Some(owner), title, text, MB_OK | MB_ICONINFORMATION);
+}
+
 fn message_box(owner: Option<HWND>, title: &str, text: &str, style: MESSAGEBOX_STYLE) -> i32 {
     let (text, title) = (HSTRING::from(text), HSTRING::from(title));
     // SAFETY: both strings outlive the call.
@@ -142,6 +147,39 @@ pub(super) fn clipboard_text(owner: HWND) -> Option<String> {
         });
         let _ = CloseClipboard();
         text
+    }
+}
+
+/// Copies UTF-16 `text` into the Windows clipboard; returns `true` on success.
+pub(super) fn set_clipboard_text(owner: HWND, text: &str) -> bool {
+    let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = units.len().saturating_mul(size_of::<u16>());
+    let format = u32::from(CF_UNICODETEXT.0);
+    // SAFETY: allocates moveable global memory, copies `units`, hands ownership to Windows on
+    // `SetClipboardData` success or frees it on error, and always closes the clipboard.
+    unsafe {
+        if OpenClipboard(Some(owner)).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, bytes) else {
+            let _ = CloseClipboard();
+            return false;
+        };
+        let ptr = GlobalLock(mem).cast::<u16>();
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(mem));
+            let _ = CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(units.as_ptr(), ptr, units.len());
+        let _ = GlobalUnlock(mem);
+        let ok = SetClipboardData(format, Some(HANDLE(mem.0))).is_ok();
+        if !ok {
+            let _ = GlobalFree(Some(mem));
+        }
+        let _ = CloseClipboard();
+        ok
     }
 }
 
