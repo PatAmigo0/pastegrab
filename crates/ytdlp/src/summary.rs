@@ -1,5 +1,7 @@
 //! The probe's summary JSON, read into the planner's types.
 
+use std::collections::HashSet;
+
 use serde::Deserialize;
 use serde_json::{Number, Value};
 
@@ -42,7 +44,7 @@ struct RawFormat {
 pub(crate) fn parse(text: &[u8]) -> serde_json::Result<MediaInfo> {
     let summary: Summary = serde_json::from_slice(text)?;
     let raw = summary.formats.unwrap_or_default();
-    let ids: Vec<&str> = raw.iter().filter_map(|f| f.format_id.as_deref()).collect();
+    let ids: HashSet<&str> = raw.iter().filter_map(|f| f.format_id.as_deref()).collect();
     let formats = raw
         .iter()
         // YouTube's `-drc` twins carry the same sound with compressed dynamics.

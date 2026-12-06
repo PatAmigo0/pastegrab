@@ -24,24 +24,35 @@ pub enum VideoCodec {
     Unknown,
 }
 
+fn lower_ascii<'a, const N: usize>(s: &str, buf: &'a mut [u8; N]) -> Option<&'a [u8]> {
+    if !s.is_ascii() || s.len() > N {
+        return None;
+    }
+    for (dst, &src) in buf.iter_mut().zip(s.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    Some(&buf[..s.len()])
+}
+
 impl VideoCodec {
     /// Reads an RFC 6381 string such as `avc1.640028` or an ffprobe name such as `h264`.
     /// `none` and an empty string mean there is no video stream.
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
-        let lower = name.to_ascii_lowercase();
-        let base = lower
-            .split_once('.')
-            .map_or(lower.as_str(), |(base, _)| base);
-        let codec = match base {
-            "" | "none" => return None,
-            "avc1" | "avc3" | "h264" => Self::H264,
-            "hev1" | "hvc1" | "hevc" | "h265" => Self::Hevc,
-            "vp8" | "vp08" => Self::Vp8,
-            "vp9" | "vp09" => Self::Vp9,
-            "av01" | "av1" => Self::Av1,
-            "mp4v" | "mpeg4" => Self::Mpeg4,
-            "mpeg2video" | "mp2v" => Self::Mpeg2,
+        let base = name.split_once('.').map_or(name, |(base, _)| base);
+        if base.is_empty() {
+            return None;
+        }
+        let mut buf = [0_u8; 10];
+        let codec = match lower_ascii(base, &mut buf) {
+            Some(b"none") => return None,
+            Some(b"avc1" | b"avc3" | b"h264") => Self::H264,
+            Some(b"hev1" | b"hvc1" | b"hevc" | b"h265") => Self::Hevc,
+            Some(b"vp8" | b"vp08") => Self::Vp8,
+            Some(b"vp9" | b"vp09") => Self::Vp9,
+            Some(b"av01" | b"av1") => Self::Av1,
+            Some(b"mp4v" | b"mpeg4") => Self::Mpeg4,
+            Some(b"mpeg2video" | b"mp2v") => Self::Mpeg2,
             _ => Self::Other,
         };
         Some(codec)
@@ -90,24 +101,28 @@ impl AudioCodec {
     /// `none` and an empty string mean there is no audio stream.
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
-        let lower = name.to_ascii_lowercase();
         // MP3 inside MP4 is signalled as an mp4a object type, not by its own name.
-        if matches!(lower.as_str(), "mp4a.6b" | "mp4a.69" | "mp4a.40.34") {
+        if name.eq_ignore_ascii_case("mp4a.6b")
+            || name.eq_ignore_ascii_case("mp4a.69")
+            || name.eq_ignore_ascii_case("mp4a.40.34")
+        {
             return Some(Self::Mp3);
         }
-        let base = lower
-            .split_once('.')
-            .map_or(lower.as_str(), |(base, _)| base);
-        let codec = match base {
-            "" | "none" => return None,
-            "mp4a" | "aac" => Self::Aac,
-            "mp3" => Self::Mp3,
-            "mp2" => Self::Mp2,
-            "opus" => Self::Opus,
-            "vorbis" => Self::Vorbis,
-            "ac-3" | "ac3" => Self::Ac3,
-            "ec-3" | "eac3" => Self::Eac3,
-            "flac" => Self::Flac,
+        let base = name.split_once('.').map_or(name, |(base, _)| base);
+        if base.is_empty() {
+            return None;
+        }
+        let mut buf = [0_u8; 6];
+        let codec = match lower_ascii(base, &mut buf) {
+            Some(b"none") => return None,
+            Some(b"mp4a" | b"aac") => Self::Aac,
+            Some(b"mp3") => Self::Mp3,
+            Some(b"mp2") => Self::Mp2,
+            Some(b"opus") => Self::Opus,
+            Some(b"vorbis") => Self::Vorbis,
+            Some(b"ac-3" | b"ac3") => Self::Ac3,
+            Some(b"ec-3" | b"eac3") => Self::Eac3,
+            Some(b"flac") => Self::Flac,
             _ => Self::Other,
         };
         Some(codec)
@@ -175,12 +190,24 @@ const SELECTOR_WORDS: [&str; 16] = [
 pub struct FormatId(String);
 
 impl FormatId {
+    /// Whether `id` is safe to pass to `-f`.
+    #[must_use]
+    pub fn is_valid(id: &str) -> bool {
+        let Some(&first) = id.as_bytes().first() else {
+            return false;
+        };
+        let allowed = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'=');
+        if !id.bytes().all(allowed) {
+            return false;
+        }
+        // Every selector word starts with an ASCII letter; numeric ids skip the table.
+        !first.is_ascii_alphabetic() || !SELECTOR_WORDS.iter().any(|w| w.eq_ignore_ascii_case(id))
+    }
+
     /// The id, when it is safe to pass to `-f`.
     #[must_use]
     pub fn parse(id: &str) -> Option<Self> {
-        let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '=');
-        let selector = SELECTOR_WORDS.iter().any(|w| w.eq_ignore_ascii_case(id));
-        (!id.is_empty() && id.chars().all(allowed) && !selector).then(|| Self(id.to_owned()))
+        Self::is_valid(id).then(|| Self(id.to_owned()))
     }
 
     /// The id as yt-dlp knows it.
@@ -217,7 +244,7 @@ impl Format {
         !self.drm
             && self.protocol != Protocol::Unsupported
             && (self.video.is_some() || self.audio.is_some())
-            && FormatId::parse(&self.id).is_some()
+            && FormatId::is_valid(&self.id)
     }
 
     /// Bytes on the wire: the reported size, or the bitrate times the duration.

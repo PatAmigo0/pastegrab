@@ -60,15 +60,21 @@ pub fn parse_timecode(raw: &str) -> Option<Duration> {
     if trimmed.is_empty() {
         return None;
     }
-    let parts: Vec<&str> = trimmed.split(':').collect();
     let parse_u64 = |s: &str| {
         (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
             .then(|| s.parse::<u64>().ok())
             .flatten()
     };
-    let secs = match parts.as_slice() {
-        [s] => parse_u64(s)?,
-        [m, s] => {
+    let mut parts = trimmed.split(':');
+    let first = parts.next()?;
+    let second = parts.next();
+    let third = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let secs = match (first, second, third) {
+        (s, None, None) => parse_u64(s)?,
+        (m, Some(s), None) => {
             let m = parse_u64(m)?;
             let s = parse_u64(s)?;
             if s >= 60 {
@@ -76,7 +82,7 @@ pub fn parse_timecode(raw: &str) -> Option<Duration> {
             }
             m.checked_mul(60)?.checked_add(s)?
         }
-        [h, m, s] => {
+        (h, Some(m), Some(s)) => {
             let h = parse_u64(h)?;
             let m = parse_u64(m)?;
             let s = parse_u64(s)?;
@@ -87,7 +93,7 @@ pub fn parse_timecode(raw: &str) -> Option<Duration> {
                 .checked_add(m.checked_mul(60)?)?
                 .checked_add(s)?
         }
-        _ => return None,
+        (_, None, Some(_)) => return None,
     };
     Some(Duration::from_secs(secs))
 }
@@ -209,6 +215,20 @@ pub struct Convert {
 /// The standard heights a screen-sized cap picks from.
 const LADDER: [u32; 6] = [360, 480, 720, 1080, 1440, 2160];
 
+enum Picked<'a> {
+    One([&'a Format; 1]),
+    Two([&'a Format; 2]),
+}
+
+impl<'a> Picked<'a> {
+    const fn as_slice(&self) -> &[&'a Format] {
+        match self {
+            Self::One(one) => one,
+            Self::Two(two) => two,
+        }
+    }
+}
+
 /// Picks the formats yt-dlp downloads for `profile`.
 ///
 /// Among videos under the height cap, a matching codec outranks height and frame rate, so a
@@ -226,47 +246,50 @@ pub fn plan_fetch(
     machine: Machine,
     section: Option<Section>,
 ) -> Result<FetchPlan, PlanError> {
-    let usable: Vec<&Format> = info.formats.iter().filter(|f| f.is_usable()).collect();
-    if usable.is_empty() {
+    let formats = &info.formats;
+    if !formats.iter().any(Format::is_usable) {
         return Err(PlanError::NoUsableFormat);
     }
     let duration = info.duration;
     let picked = match profile.video {
         Some(goal) => {
             let cap = height_cap(goal.cap, machine);
-            let video = pick_video(&usable, goal, cap, duration).ok_or(PlanError::NoVideo)?;
+            let video =
+                pick_video(formats, goal, cap, duration, false).ok_or(PlanError::NoVideo)?;
             if video.audio.is_some() {
-                vec![video]
-            } else if let Some(audio) = pick_audio(&usable, profile.audio, duration, false) {
-                vec![video, audio]
+                Picked::One([video])
+            } else if let Some(audio) = pick_audio(formats, profile.audio, duration, false) {
+                Picked::Two([video, audio])
             } else {
                 // Without an audio-only format a muxed one keeps the sound; a silent source stays silent.
-                let muxed: Vec<&Format> = usable
-                    .iter()
-                    .copied()
-                    .filter(|f| f.audio.is_some())
-                    .collect();
-                vec![pick_video(&muxed, goal, cap, duration).unwrap_or(video)]
+                let muxed = pick_video(formats, goal, cap, duration, true).unwrap_or(video);
+                Picked::One([muxed])
             }
         }
-        None => vec![pick_audio(&usable, profile.audio, duration, true).ok_or(PlanError::NoAudio)?],
+        None => Picked::One([
+            pick_audio(formats, profile.audio, duration, true).ok_or(PlanError::NoAudio)?
+        ]),
     };
-    let expected_bytes = picked
+    let slice = picked.as_slice();
+    let expected_bytes = slice
         .iter()
         .try_fold(0_u64, |sum, f| {
             sum.checked_add(f.estimated_bytes(duration)?)
         })
         .map(|bytes| share_of(bytes, duration, section));
+    let mut format_ids = Vec::with_capacity(slice.len());
+    for f in slice {
+        if let Some(id) = FormatId::parse(&f.id) {
+            format_ids.push(id);
+        }
+    }
     Ok(FetchPlan {
-        format_ids: picked
-            .iter()
-            .filter_map(|f| FormatId::parse(&f.id))
-            .collect(),
-        merge_into: merge_container(&picked, profile.container),
+        format_ids,
+        merge_into: merge_container(slice, profile.container),
         section,
         expected_bytes,
         encodes_video: profile.video.is_some()
-            && (section.is_some() || video_mismatch(&picked, profile)),
+            && (section.is_some() || video_mismatch(slice, profile)),
     })
 }
 
@@ -309,30 +332,39 @@ fn height_cap(cap: HeightCap, machine: Machine) -> u32 {
     }
 }
 
-fn pick_video<'a>(
-    formats: &[&'a Format],
+fn pick_video(
+    formats: &[Format],
     goal: VideoGoal,
     cap: u32,
     duration: Option<u32>,
-) -> Option<&'a Format> {
-    let candidates: Vec<(&'a Format, VideoStream)> = formats
-        .iter()
-        .filter_map(|&f| f.video.map(|v| (f, v)))
-        .collect();
-    let fits = |v: &VideoStream| v.height.is_none_or(|height| height <= cap);
-    if candidates.iter().any(|(_, v)| fits(v)) {
-        candidates
-            .into_iter()
-            .filter(|(_, v)| fits(v))
-            .max_by_key(|&(f, v)| video_key(f, v, goal, duration))
-            .map(|(f, _)| f)
-    } else {
-        // Every video is taller than the cap; the smallest of them beats no video at all.
-        candidates
-            .into_iter()
-            .min_by_key(|(_, v)| v.height)
-            .map(|(f, _)| f)
+    muxed_only: bool,
+) -> Option<&Format> {
+    let mut best_fit = None;
+    let mut smallest_tall = None;
+    for f in formats {
+        if !f.is_usable() || (muxed_only && f.audio.is_none()) {
+            continue;
+        }
+        let Some(v) = f.video else {
+            continue;
+        };
+        match v.height {
+            Some(height) if height > cap => {
+                if smallest_tall.is_none_or(|(_, best)| height < best) {
+                    smallest_tall = Some((f, height));
+                }
+            }
+            _ => {
+                let key = video_key(f, v, goal, duration);
+                if best_fit.is_none_or(|(_, best)| key >= best) {
+                    best_fit = Some((f, key));
+                }
+            }
+        }
     }
+    best_fit
+        .map(|(f, _)| f)
+        .or_else(|| smallest_tall.map(|(f, _)| f))
 }
 
 fn video_key(
@@ -360,21 +392,36 @@ fn video_key(
 }
 
 /// The best audio-only format, or with `muxed_too`, the best format with sound of any kind.
-fn pick_audio<'a>(
-    formats: &[&'a Format],
+fn pick_audio(
+    formats: &[Format],
     goal: AudioGoal,
     duration: Option<u32>,
     muxed_too: bool,
-) -> Option<&'a Format> {
-    let best = |audio_only: bool| {
-        formats
-            .iter()
-            .filter(|f| !audio_only || f.video.is_none())
-            .filter_map(|&f| f.audio.map(|a| (f, a)))
-            .max_by_key(|&(f, a)| audio_key(f, a, goal, duration))
-            .map(|(f, _)| f)
-    };
-    best(true).or_else(|| if muxed_too { best(false) } else { None })
+) -> Option<&Format> {
+    let mut best_only = None;
+    let mut best_muxed = None;
+    for f in formats {
+        if !f.is_usable() {
+            continue;
+        }
+        let Some(a) = f.audio else {
+            continue;
+        };
+        if f.video.is_none() {
+            let key = audio_key(f, a, goal, duration);
+            if best_only.is_none_or(|(_, best)| key >= best) {
+                best_only = Some((f, key));
+            }
+        } else if muxed_too && best_only.is_none() {
+            let key = audio_key(f, a, goal, duration);
+            if best_muxed.is_none_or(|(_, best)| key >= best) {
+                best_muxed = Some((f, key));
+            }
+        }
+    }
+    best_only
+        .map(|(f, _)| f)
+        .or_else(|| best_muxed.map(|(f, _)| f))
 }
 
 fn audio_key(

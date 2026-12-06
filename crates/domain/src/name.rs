@@ -61,17 +61,41 @@ pub fn output_name(
 /// Replaces what Windows forbids in a name with readable stand-ins and trims what it would strip.
 fn clean(title: &str) -> String {
     let mut out = String::with_capacity(title.len());
+    let mut need_space = false;
     for c in title.chars() {
         match c {
-            ':' | '|' | '/' | '\\' => out.push_str(" - "),
-            '"' => out.push('\''),
+            ':' | '|' | '/' | '\\' => {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push('-');
+                need_space = true;
+            }
+            '"' => {
+                if need_space {
+                    out.push(' ');
+                    need_space = false;
+                }
+                out.push('\'');
+            }
             '<' | '>' | '?' | '*' => {}
-            c if c.is_control() => out.push(' '),
-            c => out.push(c),
+            c if c.is_control() || c.is_whitespace() => {
+                if !out.is_empty() {
+                    need_space = true;
+                }
+            }
+            c => {
+                if need_space {
+                    out.push(' ');
+                    need_space = false;
+                }
+                out.push(c);
+            }
         }
     }
-    let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
-    trim_end(&collapsed).to_owned()
+    let keep = trim_end(&out).len();
+    out.truncate(keep);
+    out
 }
 
 /// Windows drops trailing dots and spaces, and a zero-width joiner or variation selector left at

@@ -245,14 +245,21 @@ pub(super) fn classify(mut url: Url) -> Link {
 fn by_extension(path: &str) -> Option<(LinkKind, Intent)> {
     let name = path.rsplit('/').next()?;
     let (_, ext) = name.rsplit_once('.')?;
-    let found = match ext.to_ascii_lowercase().as_str() {
-        "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" | "flv" | "wmv" | "mpg" | "mpeg" | "ts"
-        | "3gp" => (LinkKind::DirectMedia, Intent::Video),
-        "mp3" | "m4a" | "aac" | "ogg" | "oga" | "opus" | "flac" | "wav" => {
+    if !ext.is_ascii() || ext.len() > 4 {
+        return None;
+    }
+    let mut lower = [0_u8; 4];
+    for (dst, &src) in lower.iter_mut().zip(ext.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let found = match &lower[..ext.len()] {
+        b"mp4" | b"m4v" | b"mov" | b"webm" | b"mkv" | b"avi" | b"flv" | b"wmv" | b"mpg"
+        | b"mpeg" | b"ts" | b"3gp" => (LinkKind::DirectMedia, Intent::Video),
+        b"mp3" | b"m4a" | b"aac" | b"ogg" | b"oga" | b"opus" | b"flac" | b"wav" => {
             (LinkKind::DirectMedia, Intent::Audio)
         }
-        "m3u8" => (LinkKind::Manifest(ManifestKind::Hls), Intent::Video),
-        "mpd" => (LinkKind::Manifest(ManifestKind::Dash), Intent::Video),
+        b"m3u8" => (LinkKind::Manifest(ManifestKind::Hls), Intent::Video),
+        b"mpd" => (LinkKind::Manifest(ManifestKind::Dash), Intent::Video),
         _ => return None,
     };
     Some(found)
@@ -275,6 +282,14 @@ fn canonicalize(url: &mut Url, rule: &SiteRule, kind: LinkKind, id: Option<&str>
         Some((path, query)) => (path, query.strip_suffix("={id}")),
         None => (template, None),
     };
+    if path.contains("{id}") {
+        url.set_path(&path.replace("{id}", id));
+    } else {
+        url.set_path(path);
+    }
+    if id_param.is_none() && url.query().is_none() {
+        return;
+    }
     let mut pairs = Vec::new();
     if let Some(name) = id_param {
         pairs.push((name.to_owned(), id.to_owned()));
@@ -284,7 +299,6 @@ fn canonicalize(url: &mut Url, rule: &SiteRule, kind: LinkKind, id: Option<&str>
             .filter(|(key, _)| Some(key.as_ref()) != id_param)
             .map(|(key, value)| (key.into_owned(), value.into_owned())),
     );
-    url.set_path(&path.replace("{id}", id));
     clean::set_pairs(url, &pairs);
 }
 

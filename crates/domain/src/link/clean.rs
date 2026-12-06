@@ -43,15 +43,15 @@ fn retain(url: &mut Url, keep: impl Fn(&str) -> bool) {
         url.set_query(None);
         return;
     }
-    let pairs: Vec<(String, String)> = url
-        .query_pairs()
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect();
     // Re-encoding can change a query that some site depends on, so an untouched one stays as is.
-    if pairs.iter().all(|(key, _)| keep(key)) {
+    if url.query_pairs().all(|(key, _)| keep(&key)) {
         return;
     }
-    let kept: Vec<_> = pairs.into_iter().filter(|(key, _)| keep(key)).collect();
+    let kept: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(key, _)| keep(key))
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
     set_pairs(url, &kept);
 }
 
