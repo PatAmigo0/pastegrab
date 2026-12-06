@@ -1,5 +1,5 @@
 // Streams HTTP fetches through the browser network stack back to pastegrab over localhost.
-const CHUNK_LIMIT = 512 * 1024;
+const CHUNK_LIMIT = 1024 * 1024;
 const SKIP_HEADERS = new Set([
   "host",
   "content-length",
@@ -72,18 +72,23 @@ async function flushChunks(bridge, jobId, reader, controller) {
 
   async function sendPending() {
     if (pendingLen === 0) return true;
-    const merged = new Uint8Array(pendingLen);
-    let offset = 0;
-    for (const part of pending) {
-      merged.set(part, offset);
-      offset += part.byteLength;
+    let payload;
+    if (pending.length === 1) {
+      payload = pending[0];
+    } else {
+      payload = new Uint8Array(pendingLen);
+      let offset = 0;
+      for (const part of pending) {
+        payload.set(part, offset);
+        offset += part.byteLength;
+      }
     }
     pending = [];
     pendingLen = 0;
     const resp = await postBridge(
       bridge,
       `/peer/chunk?job_id=${encodeURIComponent(jobId)}&seq=${seq}`,
-      merged,
+      payload,
       "application/octet-stream",
     );
     seq += 1;

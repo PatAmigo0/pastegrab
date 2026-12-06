@@ -283,4 +283,71 @@ mod tests {
             "https://youtube.com/watch?v=abc".into(),
         ]));
     }
+
+    #[test]
+    fn reuses_a_keep_alive_connection_across_requests() {
+        use std::io::{BufRead, BufReader};
+
+        let server = BridgeServer::start(None).expect("start server");
+        let tok = server.token().to_owned();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, server.port()));
+        let mut s = TcpStream::connect(addr).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let mut reader = BufReader::new(s.try_clone().expect("clone"));
+
+        let read_reply = |reader: &mut BufReader<TcpStream>| -> (u16, String, String) {
+            let mut status_line = String::new();
+            reader.read_line(&mut status_line).expect("status");
+            let status = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|c| c.parse::<u16>().ok())
+                .unwrap_or(0);
+            let mut content_len = 0_usize;
+            let mut conn = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("header");
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    } else if k.eq_ignore_ascii_case("connection") {
+                        conn = v.trim().to_ascii_lowercase();
+                    }
+                }
+            }
+            let mut body = vec![0_u8; content_len];
+            reader.read_exact(&mut body).expect("body");
+            (status, conn, String::from_utf8(body).expect("utf8"))
+        };
+
+        for _ in 0..3 {
+            write!(
+                s,
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pastegrab-Token: {tok}\r\n\r\n"
+            )
+            .expect("write");
+            s.flush().expect("flush");
+            let (status, conn, body) = read_reply(&mut reader);
+            assert_eq!(status, 200);
+            assert_eq!(conn, "keep-alive");
+            assert_eq!(body, "ok");
+        }
+
+        write!(
+            s,
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pastegrab-Token: {tok}\r\nConnection: close\r\n\r\n"
+        )
+        .expect("write close");
+        s.flush().expect("flush close");
+        let (status, conn, _) = read_reply(&mut reader);
+        assert_eq!(status, 200);
+        assert_eq!(conn, "close");
+        let mut eof = [0_u8; 1];
+        assert_eq!(reader.read(&mut eof).expect("eof"), 0);
+    }
 }

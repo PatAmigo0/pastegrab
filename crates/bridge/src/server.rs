@@ -1,15 +1,15 @@
 //! Loopback HTTP/1.1 bridge server linking browser extensions with yt-dlp and the GUI.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -29,6 +29,9 @@ const WAIT_FOR_PEER: Duration = Duration::from_secs(4);
 const STREAM_RECV_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_POLL_SECS: u64 = 30;
 const IO_TIMEOUT: Duration = Duration::from_secs(35);
+const READER_BUF: usize = 64 * 1024;
+const MAX_CONNS: usize = 64;
+const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Discovery file read by the Native Messaging host to reach the running GUI instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +69,114 @@ pub struct BridgeServer {
     endpoint_file: Option<PathBuf>,
     stopped: Arc<AtomicBool>,
     callbacks: Arc<Callbacks>,
+    conns: Arc<ConnPool>,
+}
+
+struct ConnPool {
+    state: Mutex<ConnPoolState>,
+    ready: Condvar,
+    token: String,
+    pool: BridgePool,
+    callbacks: Arc<Callbacks>,
+}
+
+#[derive(Default)]
+struct ConnPoolState {
+    queue: VecDeque<TcpStream>,
+    workers: usize,
+    idle: usize,
+    closed: bool,
+}
+
+impl ConnPool {
+    fn new(token: String, pool: BridgePool, callbacks: Arc<Callbacks>) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(ConnPoolState::default()),
+            ready: Condvar::new(),
+            token,
+            pool,
+            callbacks,
+        })
+    }
+
+    fn dispatch(self: &Arc<Self>, stream: TcpStream) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            return;
+        }
+        if state.idle > 0 {
+            state.queue.push_back(stream);
+            self.ready.notify_one();
+            return;
+        }
+        if state.workers < MAX_CONNS {
+            state.workers += 1;
+            drop(state);
+            let me = Arc::clone(self);
+            if thread::Builder::new()
+                .name("bridge-conn".into())
+                .spawn(move || me.worker(stream))
+                .is_err()
+            {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.workers = state.workers.saturating_sub(1);
+            }
+            return;
+        }
+        if state.queue.len() < MAX_CONNS {
+            state.queue.push_back(stream);
+            self.ready.notify_one();
+        }
+    }
+
+    fn worker(self: Arc<Self>, first: TcpStream) {
+        struct Guard(Arc<ConnPool>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.workers = state.workers.saturating_sub(1);
+            }
+        }
+        let _guard = Guard(Arc::clone(&self));
+        let mut current = Some(first);
+        while let Some(stream) = current.take() {
+            handle_connection(&stream, &self.token, &self.pool, &self.callbacks);
+            drop(stream);
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(next) = state.queue.pop_front() {
+                current = Some(next);
+                continue;
+            }
+            if state.closed {
+                return;
+            }
+            state.idle += 1;
+            let deadline = Instant::now() + WORKER_IDLE_TIMEOUT;
+            loop {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                if wait.is_zero() || state.closed || !state.queue.is_empty() {
+                    break;
+                }
+                let (guard, timeout) = self
+                    .ready
+                    .wait_timeout(state, wait)
+                    .unwrap_or_else(PoisonError::into_inner);
+                state = guard;
+                if timeout.timed_out() {
+                    break;
+                }
+            }
+            state.idle = state.idle.saturating_sub(1);
+            current = state.queue.pop_front();
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.closed = true;
+        state.queue.clear();
+        self.ready.notify_all();
+    }
 }
 
 #[derive(Default)]
@@ -112,10 +223,9 @@ impl BridgeServer {
             .name("bridge-watch".into())
             .spawn(move || watch_pool.watch())?;
 
-        let accept_pool = pool.clone();
-        let accept_token = token.clone();
+        let conns = ConnPool::new(token.clone(), pool.clone(), Arc::clone(&callbacks));
+        let accept_conns = Arc::clone(&conns);
         let accept_stopped = Arc::clone(&stopped);
-        let accept_callbacks = Arc::clone(&callbacks);
         thread::Builder::new()
             .name("bridge-accept".into())
             .spawn(move || {
@@ -126,15 +236,13 @@ impl BridgeServer {
                     let Ok(stream) = incoming else {
                         continue;
                     };
-                    let pool = accept_pool.clone();
-                    let token = accept_token.clone();
-                    let callbacks = Arc::clone(&accept_callbacks);
-                    let _ = thread::Builder::new()
-                        .name("bridge-conn".into())
-                        .spawn(move || handle_connection(&stream, &token, &pool, &callbacks));
+                    accept_conns.dispatch(stream);
                 }
             })
-            .inspect_err(|_| pool.close())?;
+            .inspect_err(|_| {
+                conns.close();
+                pool.close();
+            })?;
 
         let server = Self {
             port,
@@ -143,6 +251,7 @@ impl BridgeServer {
             endpoint_file: None,
             stopped,
             callbacks,
+            conns,
         };
         match bridge_dir {
             // Dropping `server` on an error closes the threads again.
@@ -223,6 +332,7 @@ impl BridgeServer {
 impl Drop for BridgeServer {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
+        self.conns.close();
         self.pool.close();
         if let Some(path) = &self.endpoint_file {
             let _ = fs::remove_file(path);
@@ -240,44 +350,68 @@ pub fn read_endpoint(bridge_dir: &Path) -> Option<EndpointInfo> {
 }
 
 fn handle_connection(stream: &TcpStream, token: &str, pool: &BridgePool, callbacks: &Callbacks) {
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::with_capacity(READER_BUF, stream);
     // One write per reply head; a client reading its status line in one go sees it whole.
     let mut out = BufWriter::new(stream);
-    let Ok(Some(mut req)) = read_head(&mut reader) else {
-        return;
-    };
-    if !is_authorized(&req, token) {
-        reply(&mut out, 401, "unauthorized");
-        return;
-    }
-    if read_body(&mut reader, &mut req).is_err() {
-        reply(&mut out, 400, "unreadable body");
-        return;
-    }
-    match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/health") => reply(&mut out, 200, "ok"),
-        ("POST", "/peer/register") => handle_register(&mut out, &req, pool),
-        ("GET", "/peer/next") => handle_poll_next(&mut out, &req, pool),
-        ("POST", "/peer/head") => handle_peer_head(&mut out, &req, pool),
-        ("POST", "/peer/chunk") => handle_peer_chunk(&mut out, req, pool),
-        ("POST", "/peer/end") => handle_peer_end(&mut out, &req, pool),
-        ("POST", "/peer/error") => handle_peer_error(&mut out, &req, pool),
-        ("POST", "/enqueue") => handle_enqueue(&mut out, &req, callbacks),
-        ("POST", "/fetch") => handle_fetch(&mut out, &req, pool, callbacks),
-        _ => reply(&mut out, 404, "not found"),
+    let mut line_buf = Vec::with_capacity(256);
+    loop {
+        let Ok(Some(mut req)) = read_head(&mut reader, &mut line_buf) else {
+            return;
+        };
+        let keep_alive = !req.wants_close();
+        if !is_authorized(&req, token) {
+            reply(&mut out, 401, "unauthorized", false);
+            return;
+        }
+        if read_body(&mut reader, &mut req).is_err() {
+            reply(&mut out, 400, "unreadable body", false);
+            return;
+        }
+        let keep_open = match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/health") => reply(&mut out, 200, "ok", keep_alive),
+            ("POST", "/peer/register") => handle_register(&mut out, &req, pool, keep_alive),
+            ("GET", "/peer/next") => handle_poll_next(&mut out, &req, pool, keep_alive),
+            ("POST", "/peer/head") => handle_peer_head(&mut out, &req, pool, keep_alive),
+            ("POST", "/peer/chunk") => handle_peer_chunk(&mut out, req, pool, keep_alive),
+            ("POST", "/peer/end") => handle_peer_end(&mut out, &req, pool, keep_alive),
+            ("POST", "/peer/error") => handle_peer_error(&mut out, &req, pool, keep_alive),
+            ("POST", "/enqueue") => handle_enqueue(&mut out, &req, callbacks, keep_alive),
+            ("POST", "/fetch") => handle_fetch(&mut out, &req, pool, callbacks, keep_alive),
+            _ => reply(&mut out, 404, "not found", keep_alive),
+        };
+        if !keep_alive || !keep_open {
+            return;
+        }
     }
 }
 
-fn reply(out: &mut impl Write, status: u16, body: &str) {
-    let _ = write_response(out, status, reason(status), &[], body.as_bytes());
+fn reply(out: &mut impl Write, status: u16, body: &str, keep_alive: bool) -> bool {
+    write_response(
+        out,
+        status,
+        reason(status),
+        &[],
+        body.as_bytes(),
+        keep_alive,
+    )
+    .is_ok()
 }
 
 /// A refusal yt-dlp's plugin tells apart by its `X-Pastegrab-Bridge-Error` kind.
-fn refuse(out: &mut impl Write, status: u16, kind: &str, body: &str) {
+fn refuse(out: &mut impl Write, status: u16, kind: &str, body: &str, keep_alive: bool) -> bool {
     let headers = [("X-Pastegrab-Bridge-Error", kind)];
-    let _ = write_response(out, status, reason(status), &headers, body.as_bytes());
+    write_response(
+        out,
+        status,
+        reason(status),
+        &headers,
+        body.as_bytes(),
+        keep_alive,
+    )
+    .is_ok()
 }
 
 const fn reason(status: u16) -> &'static str {
@@ -305,12 +439,17 @@ struct RegisterPayload {
     version: String,
 }
 
-fn handle_register(out: &mut impl Write, req: &Request, pool: &BridgePool) {
+fn handle_register(
+    out: &mut impl Write,
+    req: &Request,
+    pool: &BridgePool,
+    keep_alive: bool,
+) -> bool {
     let Ok(payload) = serde_json::from_slice::<RegisterPayload>(&req.body) else {
-        return reply(out, 400, "invalid json");
+        return reply(out, 400, "invalid json", keep_alive);
     };
     if payload.peer_id.trim().is_empty() || payload.browser_id.trim().is_empty() {
-        return reply(out, 400, "missing peer fields");
+        return reply(out, 400, "missing peer fields", keep_alive);
     }
     pool.register_peer(ConnectedBrowser {
         peer_id: payload.peer_id,
@@ -318,12 +457,17 @@ fn handle_register(out: &mut impl Write, req: &Request, pool: &BridgePool) {
         browser_name: payload.browser_name,
         version: payload.version,
     });
-    reply(out, 200, "ok");
+    reply(out, 200, "ok", keep_alive)
 }
 
-fn handle_poll_next(out: &mut impl Write, req: &Request, pool: &BridgePool) {
+fn handle_poll_next(
+    out: &mut impl Write,
+    req: &Request,
+    pool: &BridgePool,
+    keep_alive: bool,
+) -> bool {
     let Some(peer_id) = req.query("peer_id") else {
-        return reply(out, 400, "missing peer_id");
+        return reply(out, 400, "missing peer_id", keep_alive);
     };
     let secs = req
         .query("timeout")
@@ -334,38 +478,60 @@ fn handle_poll_next(out: &mut impl Write, req: &Request, pool: &BridgePool) {
         Poll::Job(job) => {
             let body = serde_json::to_vec(&job).unwrap_or_default();
             let headers = [("Content-Type", "application/json")];
-            let _ = write_response(out, 200, "OK", &headers, &body);
+            write_response(out, 200, "OK", &headers, &body, keep_alive).is_ok()
         }
-        Poll::Idle => reply(out, 204, ""),
+        Poll::Idle => reply(out, 204, "", keep_alive),
         // The extension registers again on this answer.
-        Poll::UnknownPeer => reply(out, 404, "unknown peer"),
+        Poll::UnknownPeer => reply(out, 404, "unknown peer", keep_alive),
     }
 }
 
-fn handle_peer_head(out: &mut impl Write, req: &Request, pool: &BridgePool) {
+fn handle_peer_head(
+    out: &mut impl Write,
+    req: &Request,
+    pool: &BridgePool,
+    keep_alive: bool,
+) -> bool {
     let Some(job_id) = req.query("job_id") else {
-        return reply(out, 400, "missing job_id");
+        return reply(out, 400, "missing job_id", keep_alive);
     };
     let Ok(head) = serde_json::from_slice::<ResponseHead>(&req.body) else {
-        return reply(out, 400, "invalid head json");
+        return reply(out, 400, "invalid head json", keep_alive);
     };
-    delivered(out, pool.push_event(job_id, StreamEvent::Head(head)));
+    delivered(
+        out,
+        pool.push_event(job_id, StreamEvent::Head(head)),
+        keep_alive,
+    )
 }
 
-fn handle_peer_chunk(out: &mut impl Write, req: Request, pool: &BridgePool) {
-    let Request { query, body, .. } = req;
-    let Some(job_id) = query.get("job_id") else {
-        return reply(out, 400, "missing job_id");
+fn handle_peer_chunk(
+    out: &mut impl Write,
+    req: Request,
+    pool: &BridgePool,
+    keep_alive: bool,
+) -> bool {
+    let Some(job_id) = req.query("job_id").map(str::to_owned) else {
+        return reply(out, 400, "missing job_id", keep_alive);
     };
-    delivered(out, pool.push_event(job_id, StreamEvent::Chunk(body)));
+    delivered(
+        out,
+        pool.push_event(&job_id, StreamEvent::Chunk(req.body)),
+        keep_alive,
+    )
 }
 
-fn handle_peer_end(out: &mut impl Write, req: &Request, pool: &BridgePool) {
+fn handle_peer_end(
+    out: &mut impl Write,
+    req: &Request,
+    pool: &BridgePool,
+    keep_alive: bool,
+) -> bool {
     let Some(job_id) = req.query("job_id") else {
-        return reply(out, 400, "missing job_id");
+        return reply(out, 400, "missing job_id", keep_alive);
     };
     let _ = pool.push_event(job_id, StreamEvent::End);
-    reply(out, 200, "ok");
+    reply(out, 200, "ok", keep_alive)
 }
 
 #[derive(Deserialize)]
@@ -373,36 +539,46 @@ struct ErrorPayload {
     error: String,
 }
 
-fn handle_peer_error(out: &mut impl Write, req: &Request, pool: &BridgePool) {
+fn handle_peer_error(
+    out: &mut impl Write,
+    req: &Request,
+    pool: &BridgePool,
+    keep_alive: bool,
+) -> bool {
     let Some(job_id) = req.query("job_id") else {
-        return reply(out, 400, "missing job_id");
+        return reply(out, 400, "missing job_id", keep_alive);
     };
     let message = serde_json::from_slice::<ErrorPayload>(&req.body)
         .map_or_else(|_| "browser fetch failed".to_owned(), |p| p.error);
     let _ = pool.push_event(job_id, StreamEvent::Error(message));
-    reply(out, 200, "ok");
+    reply(out, 200, "ok", keep_alive)
 }
 
 /// `410 Gone` tells the extension to abort a fetch nobody waits for any more.
-fn delivered(out: &mut impl Write, taken: bool) {
+fn delivered(out: &mut impl Write, taken: bool, keep_alive: bool) -> bool {
     if taken {
-        reply(out, 200, "ok");
+        reply(out, 200, "ok", keep_alive)
     } else {
-        reply(out, 410, "cancelled");
+        reply(out, 410, "cancelled", keep_alive)
     }
 }
 
-fn handle_enqueue(out: &mut impl Write, req: &Request, callbacks: &Callbacks) {
+fn handle_enqueue(
+    out: &mut impl Write,
+    req: &Request,
+    callbacks: &Callbacks,
+    keep_alive: bool,
+) -> bool {
     let Ok(payload) = serde_json::from_slice::<EnqueueRequest>(&req.body) else {
-        return reply(out, 400, "invalid enqueue json");
+        return reply(out, 400, "invalid enqueue json", keep_alive);
     };
     if validate_bridge_url(&payload.url).is_err() {
-        return reply(out, 400, "invalid url");
+        return reply(out, 400, "invalid url", keep_alive);
     }
     if let Some(hook) = callbacks.enqueue() {
         hook(payload);
     }
-    reply(out, 200, "ok");
+    reply(out, 200, "ok", keep_alive)
 }
 
 #[derive(Deserialize)]
@@ -451,10 +627,16 @@ fn parse_fetch_meta(req: &Request) -> Result<FetchMeta, MetaError> {
     Ok(meta)
 }
 
-fn handle_fetch(out: &mut impl Write, req: &Request, pool: &BridgePool, callbacks: &Callbacks) {
+fn handle_fetch(
+    out: &mut impl Write,
+    req: &Request,
+    pool: &BridgePool,
+    callbacks: &Callbacks,
+    keep_alive: bool,
+) -> bool {
     let meta = match parse_fetch_meta(req) {
         Ok(meta) => meta,
-        Err(e) => return refuse(out, e.status, e.kind, &e.message),
+        Err(e) => return refuse(out, e.status, e.kind, &e.message, keep_alive),
     };
     let job = FetchJob {
         job_id: String::new(),
@@ -468,47 +650,70 @@ fn handle_fetch(out: &mut impl Write, req: &Request, pool: &BridgePool, callback
     let Some((job_id, rx)) =
         pool.submit_fetch(job, explicit_peer, preferred.as_deref(), WAIT_FOR_PEER)
     else {
-        return refuse(out, 503, "unavailable", "no browser extension connected");
+        return refuse(
+            out,
+            503,
+            "unavailable",
+            "no browser extension connected",
+            keep_alive,
+        );
     };
     let _cleanup = JobCleanup {
         pool,
         job_id: &job_id,
     };
-    relay_stream(out, &rx);
+    relay_stream(out, &rx, keep_alive)
 }
 
-fn relay_stream(out: &mut impl Write, rx: &Receiver<StreamEvent>) {
+fn relay_stream(out: &mut impl Write, rx: &Receiver<StreamEvent>, keep_alive: bool) -> bool {
     let head = match rx.recv_timeout(STREAM_RECV_TIMEOUT) {
         Ok(StreamEvent::Head(head)) => head,
-        Ok(StreamEvent::Error(msg)) => return refuse(out, 502, "fetch", &msg),
+        Ok(StreamEvent::Error(msg)) => return refuse(out, 502, "fetch", &msg, keep_alive),
         Ok(StreamEvent::Chunk(_) | StreamEvent::End) => {
-            return refuse(out, 502, "protocol", "missing response head");
+            return refuse(out, 502, "protocol", "missing response head", keep_alive);
         }
         Err(RecvTimeoutError::Timeout) => {
-            return refuse(out, 504, "timeout", "browser extension timed out");
+            return refuse(
+                out,
+                504,
+                "timeout",
+                "browser extension timed out",
+                keep_alive,
+            );
         }
         Err(RecvTimeoutError::Disconnected) => {
-            return refuse(out, 503, "unavailable", "browser extension went away");
+            return refuse(
+                out,
+                503,
+                "unavailable",
+                "browser extension went away",
+                keep_alive,
+            );
         }
     };
     let head_b64 = BASE64.encode(serde_json::to_vec(&head).unwrap_or_default());
-    if write_chunked_head(out, &[("X-Pastegrab-Response", head_b64.as_str())]).is_err() {
-        return;
+    if write_chunked_head(
+        out,
+        &[("X-Pastegrab-Response", head_b64.as_str())],
+        keep_alive,
+    )
+    .is_err()
+    {
+        return false;
     }
     loop {
         match rx.recv_timeout(STREAM_RECV_TIMEOUT) {
             Ok(StreamEvent::Chunk(bytes)) => {
                 if write_chunk(out, &bytes).is_err() {
-                    return;
+                    return false;
                 }
             }
             Ok(StreamEvent::End) => {
-                let _ = write_chunk_end(out);
-                return;
+                return write_chunk_end(out).is_ok();
             }
             Ok(StreamEvent::Head(_)) => {}
-            // The body stays unterminated, so the client sees a short read, not a whole file.
-            Ok(StreamEvent::Error(_)) | Err(_) => return,
+            // The body stays unterminated and the socket closes so the client sees a short read.
+            Ok(StreamEvent::Error(_)) | Err(_) => return false,
         }
     }
 }
@@ -547,15 +752,15 @@ mod tests {
 
     use super::{ResponseHead, StreamEvent, relay_stream};
 
-    fn relayed(events: Vec<StreamEvent>) -> String {
+    fn relayed(events: Vec<StreamEvent>) -> (String, bool) {
         let (tx, rx) = mpsc::sync_channel(16);
         for event in events {
             tx.send(event).expect("queued");
         }
         drop(tx);
         let mut out = Vec::new();
-        relay_stream(&mut out, &rx);
-        String::from_utf8(out).expect("ascii")
+        let keep_open = relay_stream(&mut out, &rx, true);
+        (String::from_utf8(out).expect("ascii"), keep_open)
     }
 
     fn head() -> StreamEvent {
@@ -568,27 +773,31 @@ mod tests {
 
     #[test]
     fn only_a_finished_body_gets_the_closing_chunk() {
-        let whole = relayed(vec![
+        let (whole, ok) = relayed(vec![
             head(),
             StreamEvent::Chunk(b"abc".to_vec()),
             StreamEvent::End,
         ]);
+        assert!(ok);
         assert!(whole.ends_with("3\r\nabc\r\n0\r\n\r\n"), "{whole}");
 
-        let broken = relayed(vec![
+        let (broken, ok) = relayed(vec![
             head(),
             StreamEvent::Chunk(b"abc".to_vec()),
             StreamEvent::Error("net::ERR_CONNECTION_RESET".into()),
         ]);
+        assert!(!ok);
         assert!(broken.ends_with("3\r\nabc\r\n"), "{broken}");
 
-        let lost = relayed(vec![head(), StreamEvent::Chunk(b"abc".to_vec())]);
+        let (lost, ok) = relayed(vec![head(), StreamEvent::Chunk(b"abc".to_vec())]);
+        assert!(!ok);
         assert!(lost.ends_with("3\r\nabc\r\n"), "{lost}");
     }
 
     #[test]
     fn a_peer_lost_before_the_head_reads_as_unavailable() {
-        let reply = relayed(Vec::new());
+        let (reply, ok) = relayed(Vec::new());
+        assert!(ok);
         assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
         assert!(
             reply.contains("X-Pastegrab-Bridge-Error: unavailable"),
