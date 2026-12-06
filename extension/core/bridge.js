@@ -185,6 +185,14 @@ if (toolbar && toolbar.onClicked) {
   });
 }
 
+// The worker starts with the browser only for an event it listens to.
+const connectNow = () => {
+  ensureNativeConnected();
+  requestDiscovery();
+};
+extApi.runtime.onStartup.addListener(connectNow);
+extApi.runtime.onInstalled.addListener(connectNow);
+
 platformAdapter.scheduleKeepAlive(() => {
   ensureNativeConnected();
   if (!activeBridge) {
